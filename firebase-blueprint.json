@@ -1,0 +1,268 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public gamer profile without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40, "pattern": "^[a-zA-Z0-9_\\.\\-]+$" },
+        "bio": { "type": "string", "maxLength": 280 },
+        "avatarUrl": { "type": "string", "maxLength": 200000 },
+        "coverUrl": { "type": "string", "maxLength": 200000 },
+        "favoriteGame": { "type": "string", "maxLength": 50 },
+        "region": { "type": "string", "maxLength": 40 },
+        "experienceLevel": { "type": "string", "maxLength": 40 },
+        "playStyle": { "type": "string", "maxLength": 60 },
+        "onboardingCompleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "handle", "createdAt", "updatedAt"]
+    },
+    "GamerDirectoryEntry": {
+      "title": "GamerDirectoryEntry",
+      "description": "Public searchable gamer identity for WhatsApp-style direct chats and group invites (no PII).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "avatarUrl": { "type": "string", "maxLength": 200000 },
+        "favoriteGame": { "type": "string", "maxLength": 50 },
+        "searchable": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "handle", "searchable", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Private user settings and preferences isolated from public reads.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "streamQuality": { "type": "string", "enum": ["Auto", "1080p60", "720p"] },
+        "liveNotifications": { "type": "boolean" },
+        "communityMentions": { "type": "boolean" },
+        "showOnlineStatus": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "streamQuality", "liveNotifications", "communityMentions", "showOnlineStatus", "updatedAt"]
+    },
+    "UserLikedPost": {
+      "title": "UserLikedPost",
+      "description": "Index of posts liked by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "postId", "createdAt"]
+    },
+    "UserSavedPost": {
+      "title": "UserSavedPost",
+      "description": "Index of posts saved/bookmarked by the authenticated user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "postId", "createdAt"]
+    },
+    "UserNotification": {
+      "title": "UserNotification",
+      "description": "Activity notification belonging to a user (likes, comments, mentions, live alerts).",
+      "type": "object",
+      "properties": {
+        "recipientId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "actorHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "actorAvatar": { "type": "string", "maxLength": 200000 },
+        "type": { "type": "string", "enum": ["like", "comment", "live", "message"] },
+        "postId": { "type": "string", "maxLength": 128 },
+        "snippet": { "type": "string", "maxLength": 200 },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipientId", "actorId", "actorName", "actorHandle", "type", "read", "createdAt"]
+    },
+    "Post": {
+      "title": "Post",
+      "description": "Home feed post containing thoughts, Cloudinary images, or Cloudinary videos.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "authorHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "authorAvatar": { "type": "string", "maxLength": 200000 },
+        "type": { "type": "string", "enum": ["thought", "image", "video"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "mediaUrl": { "type": "string", "maxLength": 900000 },
+        "mediaChunkCount": { "type": "number" },
+        "mediaMimeType": { "type": "string", "maxLength": 80 },
+        "gameTag": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "likeCount": { "type": "number" },
+        "commentCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "authorHandle", "type", "content", "gameTag", "visibility", "likeCount", "commentCount", "createdAt", "updatedAt"]
+    },
+    "PostMediaChunk": {
+      "title": "PostMediaChunk",
+      "description": "Legacy chunked gallery video data segment belonging to a Home feed post.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "index": { "type": "number" },
+        "data": { "type": "string", "minLength": 1, "maxLength": 600000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "authorId", "index", "data", "createdAt"]
+    },
+    "PostLike": {
+      "title": "PostLike",
+      "description": "Relational like record on a post.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "postId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "postId", "createdAt"]
+    },
+    "PostComment": {
+      "title": "PostComment",
+      "description": "Comment on a Home feed post.",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "authorHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "authorAvatar": { "type": "string", "maxLength": 200000 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["postId", "authorId", "authorName", "authorHandle", "text", "createdAt"]
+    },
+    "LiveStream": {
+      "title": "LiveStream",
+      "description": "Real-time live stream session with camera or screen share, audio mute, comment controls, and audience visibility.",
+      "type": "object",
+      "properties": {
+        "hostId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "hostHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "hostAvatar": { "type": "string", "maxLength": 200000 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "gameTitle": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "videoMode": { "type": "string", "enum": ["tactical", "tournament", "circuit", "zego"] },
+        "streamSource": { "type": "string", "enum": ["camera", "screen"] },
+        "startMuted": { "type": "boolean" },
+        "allowComments": { "type": "boolean" },
+        "audience": { "type": "string", "enum": ["everyone", "gamers", "private"] },
+        "posterUrl": { "type": "string", "maxLength": 1000 },
+        "zegoRoomId": { "type": "string", "maxLength": 128 },
+        "visibility": { "type": "string", "enum": ["public", "private"] },
+        "isLive": { "type": "boolean" },
+        "viewerCount": { "type": "number" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostId", "hostName", "hostHandle", "title", "gameTitle", "videoMode", "posterUrl", "visibility", "isLive", "viewerCount", "startedAt", "updatedAt"]
+    },
+    "LiveComment": {
+      "title": "LiveComment",
+      "description": "Real-time comment inside a live stream.",
+      "type": "object",
+      "properties": {
+        "streamId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["streamId", "authorId", "authorName", "text", "createdAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "WhatsApp-style 1-on-1 direct or group chat thread.",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["direct", "group"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "avatarUrl": { "type": "string", "maxLength": 200000 },
+        "isPublicGroup": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participantIds": { "type": "array" },
+        "adminIds": { "type": "array" },
+        "lastMessageText": { "type": "string", "maxLength": 200 },
+        "lastMessageSenderName": { "type": "string", "maxLength": 60 },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "name", "isPublicGroup", "createdBy", "participantIds", "adminIds", "lastMessageText", "lastMessageSenderName", "lastMessageAt", "createdAt", "updatedAt"]
+    },
+    "ChatMember": {
+      "title": "ChatMember",
+      "description": "Participant inside a WhatsApp-style chat thread.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chatId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "avatarUrl": { "type": "string", "maxLength": 200000 },
+        "role": { "type": "string", "enum": ["admin", "member"] },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "lastReadAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "chatId", "displayName", "handle", "role", "joinedAt", "lastReadAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "WhatsApp-style chat message supporting text, replies, and Cloudinary photos/videos.",
+      "type": "object",
+      "properties": {
+        "chatId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "senderHandle": { "type": "string", "maxLength": 40 },
+        "senderAvatar": { "type": "string", "maxLength": 200000 },
+        "type": { "type": "string", "enum": ["text", "image", "video"] },
+        "text": { "type": "string", "maxLength": 1000 },
+        "mediaUrl": { "type": "string", "maxLength": 200000 },
+        "replyToId": { "type": "string", "maxLength": 128 },
+        "replyToSender": { "type": "string", "maxLength": 60 },
+        "replyToSnippet": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["chatId", "senderId", "senderName", "type", "text", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Public gamer profiles." },
+    "/users/{userId}/private/{settingId}": { "schema": { "$ref": "#/entities/UserSettings" }, "description": "Owner-only settings." },
+    "/users/{userId}/likedPosts/{postId}": { "schema": { "$ref": "#/entities/UserLikedPost" }, "description": "Owner-only liked post index." },
+    "/users/{userId}/savedPosts/{postId}": { "schema": { "$ref": "#/entities/UserSavedPost" }, "description": "Owner-only saved/bookmarked post index." },
+    "/users/{userId}/notifications/{notificationId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Owner-only activity notifications." },
+    "/gamerDirectory/{userId}": { "schema": { "$ref": "#/entities/GamerDirectoryEntry" }, "description": "Searchable gamer directory for direct chats." },
+    "/posts/{postId}": { "schema": { "$ref": "#/entities/Post" }, "description": "Public Home feed posts." },
+    "/posts/{postId}/mediaChunks/{chunkId}": { "schema": { "$ref": "#/entities/PostMediaChunk" }, "description": "Legacy chunked video payloads." },
+    "/posts/{postId}/likes/{userId}": { "schema": { "$ref": "#/entities/PostLike" }, "description": "Post like markers." },
+    "/posts/{postId}/comments/{commentId}": { "schema": { "$ref": "#/entities/PostComment" }, "description": "Post comments." },
+    "/streams/{streamId}": { "schema": { "$ref": "#/entities/LiveStream" }, "description": "ZegoCloud live streams." },
+    "/streams/{streamId}/comments/{commentId}": { "schema": { "$ref": "#/entities/LiveComment" }, "description": "Live comments." },
+    "/chats/{chatId}": { "schema": { "$ref": "#/entities/ChatThread" }, "description": "WhatsApp-style direct & group chats." },
+    "/chats/{chatId}/members/{userId}": { "schema": { "$ref": "#/entities/ChatMember" }, "description": "Chat participants." },
+    "/chats/{chatId}/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessage" }, "description": "Chat messages." }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "Kodax",
+  "description": "Live streaming, gaming feeds, and gamer communities.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

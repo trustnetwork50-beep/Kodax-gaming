@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Bricolage Grotesque', system-ui, -apple-system, sans-serif;
+    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    font-size: 16.5px;
+    line-height: 1.55;
+    background-color: #ffffff;
+    color: #0a0a0c;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  @media (min-width: 640px) {
+    html {
+      font-size: 17px;
+    }
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    letter-spacing: -0.02em;
+  }
+
+  .font-mono-nums {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.025em;
+  }
+}
+
+/* Frosted Glassmorphism Surfaces (Daylight White + Obsidian Black Accents) */
+.glass-surface {
+  background: rgba(255, 255, 255, 0.84);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid rgba(10, 10, 12, 0.09);
+  box-shadow: 0 10px 30px -12px rgba(10, 10, 12, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.glass-dark-overlay {
+  background: rgba(10, 10, 12, 0.62);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+/* Subtle daylight canvas */
+.kodax-canvas-bg {
+  background-color: #ffffff;
+  background-image:
+    radial-gradient(at 14% 8%, rgba(10, 10, 12, 0.04) 0px, transparent 48%),
+    radial-gradient(at 88% 18%, rgba(10, 10, 12, 0.03) 0px, transparent 42%),
+    radial-gradient(at 52% 88%, rgba(10, 10, 12, 0.035) 0px, transparent 52%);
+}
+
+/* Subtle WhatsApp-inspired chat canvas texture */
+.whatsapp-chat-bg {
+  background-color: #efeae2;
+  background-image: radial-gradient(rgba(10, 10, 12, 0.045) 1px, transparent 0);
+  background-size: 20px 20px;
+}
+
+/* Hide scrollbars cleanly for horizontal tabs & live chat */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,1262 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  Gamepad2,
+  Globe,
+  Lock,
+  LogIn,
+  MapPin,
+  MessageCircle,
+  MessageSquare,
+  MessageSquareOff,
+  MicOff,
+  MonitorUp,
+  Play,
+  Plus,
+  Radio,
+  Send,
+  StopCircle,
+  Users,
+  Video,
+  X,
+} from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import { GENERATED_ASSETS, STARTER_STREAMS } from '../data/starterData';
+import {
+  FeedPost,
+  GamerDirectoryEntry,
+  LiveComment,
+  LiveStream,
+  PostType,
+  StreamAudience,
+  StreamSource,
+  StreamVideoMode,
+  UserProfile,
+  VALIDATION_LIMITS,
+} from '../types';
+import {
+  getIntegrationStatus,
+  getVideoPosterUrl,
+  optimizeMediaDeliveryUrl,
+} from '../utils/cloudinary';
+import { formatCompactNumber } from '../utils/media';
+import { ZegoLiveStage } from './ZegoLiveStage';
+
+interface LiveViewProps {
+  currentUserId: string | null;
+  profile: UserProfile | null;
+  onRequireAuth: () => void;
+  onExitLive?: () => void;
+  onStartDirectChat?: (gamer: GamerDirectoryEntry) => void;
+  requestedStreamId?: string | null;
+}
+
+export function LiveView({
+  currentUserId,
+  profile,
+  onRequireAuth,
+  onExitLive,
+  onStartDirectChat,
+  requestedStreamId = null,
+}: LiveViewProps) {
+  const [streams, setStreams] = useState<LiveStream[]>(STARTER_STREAMS);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [showChat, setShowChat] = useState(true);
+  const [comments, setComments] = useState<LiveComment[]>([]);
+  const [commentText, setCommentText] = useState('');
+  const [sending, setSending] = useState(false);
+
+  // Live broadcast room state
+  const [liveServiceReady, setLiveServiceReady] = useState<boolean>(false);
+  const [liveNotice, setLiveNotice] = useState<string | null>(null);
+  const [liveRoomViewerCount, setLiveRoomViewerCount] = useState<number | null>(null);
+  const [liveRetryNonce, setLiveRetryNonce] = useState(0);
+
+  // Go Live sheet state
+  const [goLiveOpen, setGoLiveOpen] = useState(false);
+  const [streamTitle, setStreamTitle] = useState('');
+  const [streamGame, setStreamGame] = useState('Free Fire');
+  const [streamSource, setStreamSource] = useState<StreamSource>('camera');
+  const [startMuted, setStartMuted] = useState(false);
+  const [disallowComments, setDisallowComments] = useState(false);
+  const [audience, setAudience] = useState<StreamAudience>('everyone');
+  const [creatingStream, setCreatingStream] = useState(false);
+
+  // Streamer profile modal state & avatar cache
+  const [hostProfilesCache, setHostProfilesCache] = useState<Record<string, UserProfile>>({});
+  const [streamerModalOpen, setStreamerModalOpen] = useState(false);
+  const [streamerModalLoading, setStreamerModalLoading] = useState(false);
+  const [streamerProfile, setStreamerProfile] = useState<UserProfile | null>(null);
+  const [streamerPosts, setStreamerPosts] = useState<FeedPost[]>([]);
+
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeStream = streams[activeIndex] || streams[0] || STARTER_STREAMS[0];
+  const isHost = Boolean(currentUserId && activeStream.hostId === currentUserId);
+  const hasRealZegoRoom = Boolean(
+    activeStream.zegoRoomId && activeStream.isLive && !activeStream.isStarter
+  );
+  const commentsAllowed = activeStream.allowComments !== false;
+  const cachedHostProfile = activeStream.hostId ? hostProfilesCache[activeStream.hostId] : undefined;
+  const activeHostAvatar =
+    activeStream.hostAvatar ||
+    cachedHostProfile?.avatarUrl ||
+    (isHost ? profile?.avatarUrl : undefined);
+
+  // Check if live video service is ready
+  useEffect(() => {
+    let cancelled = false;
+    void getIntegrationStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setLiveServiceReady(status.zegocloud.configured);
+      })
+      .catch(() => {
+        if (!cancelled) setLiveServiceReady(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Subscribe to public live streams (+ own private streams if signed in)
+  useEffect(() => {
+    let publicDocs: LiveStream[] = [];
+    let ownDocs: LiveStream[] = [];
+
+    const parseDoc = (d: { id: string; data: () => Record<string, unknown> }): LiveStream => {
+      const data = d.data();
+      const started = data.startedAt as { toMillis?: () => number } | undefined;
+      return {
+        id: d.id,
+        hostId: String(data.hostId || ''),
+        hostName: String(data.hostName || 'Streamer'),
+        hostHandle: String(data.hostHandle || 'live'),
+        hostAvatar: data.hostAvatar ? String(data.hostAvatar) : undefined,
+        title: String(data.title || 'Live Broadcast'),
+        gameTitle: String(data.gameTitle || 'Gaming'),
+        videoMode: (data.videoMode as StreamVideoMode) || 'zego',
+        streamSource: data.streamSource === 'screen' ? 'screen' : 'camera',
+        startMuted: Boolean(data.startMuted),
+        allowComments: typeof data.allowComments === 'boolean' ? data.allowComments : true,
+        audience:
+          data.audience === 'gamers' || data.audience === 'private'
+            ? (data.audience as StreamAudience)
+            : 'everyone',
+        posterUrl: String(data.posterUrl || GENERATED_ASSETS.liveStreamStage),
+        zegoRoomId: data.zegoRoomId ? String(data.zegoRoomId) : undefined,
+        visibility: data.visibility === 'private' ? 'private' : 'public',
+        isLive: Boolean(data.isLive),
+        viewerCount: Number(data.viewerCount || 0),
+        startedAtMs:
+          started && typeof started.toMillis === 'function' ? started.toMillis() : Date.now(),
+      };
+    };
+
+    const syncCombined = () => {
+      const mergedMap = new Map<string, LiveStream>();
+      ownDocs.forEach((s) => {
+        if (s.isLive) mergedMap.set(s.id, s);
+      });
+      publicDocs.forEach((s) => {
+        if (s.isLive) mergedMap.set(s.id, s);
+      });
+      const liveOnly = Array.from(mergedMap.values()).sort(
+        (a, b) => b.startedAtMs - a.startedAtMs
+      );
+      if (liveOnly.length === 0) {
+        setStreams(STARTER_STREAMS);
+        setActiveIndex(0);
+        setLiveNotice(null);
+        setLiveRoomViewerCount(null);
+        return;
+      }
+      setStreams(liveOnly);
+      setActiveIndex((prev) => (prev >= liveOnly.length ? 0 : prev));
+    };
+
+    const publicQuery = query(
+      collection(db, 'streams'),
+      where('visibility', '==', 'public'),
+      orderBy('startedAt', 'desc'),
+      limit(15)
+    );
+
+    const unsubPublic = onSnapshot(
+      publicQuery,
+      (snapshot) => {
+        publicDocs = snapshot.docs.map((d) => parseDoc(d));
+        syncCombined();
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'streams');
+      }
+    );
+
+    let unsubOwn: (() => void) | null = null;
+    if (currentUserId) {
+      const ownQuery = query(
+        collection(db, 'streams'),
+        where('hostId', '==', currentUserId),
+        limit(5)
+      );
+      unsubOwn = onSnapshot(
+        ownQuery,
+        (snapshot) => {
+          ownDocs = snapshot.docs.map((d) => parseDoc(d));
+          syncCombined();
+        },
+        () => {
+          // Ignore transient own-stream listener errors
+        }
+      );
+    }
+
+    return () => {
+      unsubPublic();
+      unsubOwn?.();
+    };
+  }, [currentUserId]);
+
+  // Reset transient stream UI state when switching active stream & preload host profile avatar
+  useEffect(() => {
+    setLiveNotice(null);
+    setLiveRoomViewerCount(null);
+
+    const hostId = activeStream?.hostId;
+    if (!hostId || activeStream.isStarter || hostProfilesCache[hostId]) return;
+
+    let cancelled = false;
+    void getDoc(doc(db, 'users', hostId))
+      .then((snap) => {
+        if (cancelled || !snap.exists()) return;
+        const data = snap.data();
+        const loaded: UserProfile = {
+          uid: snap.id,
+          displayName: String(data.displayName || activeStream.hostName),
+          handle: String(data.handle || activeStream.hostHandle),
+          bio: data.bio ? String(data.bio) : '',
+          avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
+          coverUrl: data.coverUrl ? String(data.coverUrl) : undefined,
+          favoriteGame: data.favoriteGame ? String(data.favoriteGame) : 'Free Fire',
+          region: data.region ? String(data.region) : 'Global',
+        };
+        setHostProfilesCache((prev) => ({ ...prev, [hostId]: loaded }));
+      })
+      .catch(() => {
+        // Ignore profile preload failure cleanly
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStream?.id, activeStream?.hostId, activeStream?.isStarter]);
+
+  // Jump to requested stream when navigated externally
+  useEffect(() => {
+    if (!requestedStreamId) return;
+    const idx = streams.findIndex((s) => s.id === requestedStreamId);
+    if (idx >= 0) {
+      setActiveIndex(idx);
+    }
+  }, [requestedStreamId, streams]);
+
+  // Track real-time viewer presence on active non-starter stream (for viewers)
+  useEffect(() => {
+    if (
+      !currentUserId ||
+      !activeStream ||
+      activeStream.isStarter ||
+      !activeStream.isLive ||
+      activeStream.hostId === currentUserId
+    ) {
+      return;
+    }
+
+    const streamRef = doc(db, 'streams', activeStream.id);
+    let joined = false;
+
+    void updateDoc(streamRef, {
+      viewerCount: increment(1),
+      updatedAt: serverTimestamp(),
+    })
+      .then(() => {
+        joined = true;
+      })
+      .catch(() => {
+        // Ignore transient view counter errors
+      });
+
+    return () => {
+      if (!joined) return;
+      void updateDoc(streamRef, {
+        viewerCount: increment(-1),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        // Ignore cleanup errors
+      });
+    };
+  }, [currentUserId, activeStream?.id, activeStream?.isStarter, activeStream?.isLive]);
+
+  // Subscribe to live comments on active stream
+  useEffect(() => {
+    if (!activeStream || activeStream.isStarter) {
+      setComments([
+        {
+          id: 'preview-c1',
+          streamId: activeStream?.id || 'starter',
+          authorId: 'kodax-fan-1',
+          authorName: 'Devon_K',
+          text: 'Clean peek on B main, tracking on point.',
+          createdAtMs: Date.now() - 45000,
+        },
+        {
+          id: 'preview-c2',
+          streamId: activeStream?.id || 'starter',
+          authorId: 'kodax-fan-2',
+          authorName: 'MinaPlays',
+          text: 'Broadcast clarity looks unreal.',
+          createdAtMs: Date.now() - 18000,
+        },
+      ]);
+      return;
+    }
+
+    const commentsQuery = query(
+      collection(db, 'streams', activeStream.id, 'comments'),
+      orderBy('createdAt', 'asc'),
+      limit(60)
+    );
+
+    const unsubscribe = onSnapshot(
+      commentsQuery,
+      (snapshot) => {
+        const loaded: LiveComment[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            streamId: activeStream.id,
+            authorId: String(data.authorId || ''),
+            authorName: String(data.authorName || 'Viewer'),
+            text: String(data.text || ''),
+            createdAtMs:
+              data.createdAt && typeof data.createdAt.toMillis === 'function'
+                ? data.createdAt.toMillis()
+                : Date.now(),
+          };
+        });
+        setComments(loaded);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, `streams/${activeStream.id}/comments`);
+      }
+    );
+
+    return unsubscribe;
+  }, [activeStream?.id, activeStream?.isStarter]);
+
+  useEffect(() => {
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [comments]);
+
+  const handleSendComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStream || !commentsAllowed) return;
+    if (!currentUserId || !profile) {
+      onRequireAuth();
+      return;
+    }
+
+    const trimmed = commentText.trim();
+    if (!trimmed || trimmed.length > VALIDATION_LIMITS.LIVE_COMMENT_MAX) return;
+
+    if (activeStream.isStarter) {
+      setComments((prev) => [
+        ...prev,
+        {
+          id: `local-${Date.now()}`,
+          streamId: activeStream.id,
+          authorId: currentUserId,
+          authorName: profile.displayName,
+          text: trimmed,
+          createdAtMs: Date.now(),
+        },
+      ]);
+      setCommentText('');
+      return;
+    }
+
+    setSending(true);
+    try {
+      await addDoc(collection(db, 'streams', activeStream.id, 'comments'), {
+        streamId: activeStream.id,
+        authorId: currentUserId,
+        authorName: profile.displayName.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX),
+        text: trimmed,
+        createdAt: serverTimestamp(),
+      });
+      setCommentText('');
+    } catch (error) {
+      handleFirestoreError(
+        error,
+        OperationType.CREATE,
+        `streams/${activeStream.id}/comments`
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleToggleAllowComments = async () => {
+    if (!activeStream || activeStream.isStarter || !isHost) return;
+    try {
+      await updateDoc(doc(db, 'streams', activeStream.id), {
+        allowComments: !commentsAllowed,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `streams/${activeStream.id}`);
+    }
+  };
+
+  const handleOpenStreamerProfile = async () => {
+    if (!activeStream) return;
+    setStreamerModalOpen(true);
+
+    if (activeStream.isStarter) {
+      setStreamerProfile({
+        uid: activeStream.hostId,
+        displayName: activeStream.hostName,
+        handle: activeStream.hostHandle,
+        bio: `Streaming ${activeStream.gameTitle} live on Kodax.`,
+        avatarUrl: activeHostAvatar,
+        coverUrl: activeStream.posterUrl,
+        favoriteGame: activeStream.gameTitle,
+        region: 'Global',
+      });
+      setStreamerPosts([]);
+      setStreamerModalLoading(false);
+      return;
+    }
+
+    const cached = hostProfilesCache[activeStream.hostId];
+    setStreamerProfile(
+      cached || {
+        uid: activeStream.hostId,
+        displayName: activeStream.hostName,
+        handle: activeStream.hostHandle,
+        avatarUrl: activeHostAvatar,
+        favoriteGame: activeStream.gameTitle,
+      }
+    );
+    setStreamerModalLoading(true);
+
+    try {
+      const [userSnap, postsSnap] = await Promise.all([
+        cached ? Promise.resolve(null) : getDoc(doc(db, 'users', activeStream.hostId)),
+        getDocs(
+          query(
+            collection(db, 'posts'),
+            where('visibility', '==', 'public'),
+            orderBy('createdAt', 'desc'),
+            limit(30)
+          )
+        ),
+      ]);
+
+      if (userSnap && userSnap.exists()) {
+        const data = userSnap.data();
+        const loadedUser: UserProfile = {
+          uid: userSnap.id,
+          displayName: String(data.displayName || activeStream.hostName),
+          handle: String(data.handle || activeStream.hostHandle),
+          bio: data.bio ? String(data.bio) : '',
+          avatarUrl: data.avatarUrl ? String(data.avatarUrl) : activeHostAvatar,
+          coverUrl: data.coverUrl ? String(data.coverUrl) : undefined,
+          favoriteGame: data.favoriteGame ? String(data.favoriteGame) : activeStream.gameTitle,
+          region: data.region ? String(data.region) : 'Global',
+        };
+        setHostProfilesCache((prev) => ({ ...prev, [activeStream.hostId]: loadedUser }));
+        setStreamerProfile(loadedUser);
+      }
+
+      const authorPosts: FeedPost[] = postsSnap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            authorId: String(data.authorId || ''),
+            authorName: String(data.authorName || 'Player'),
+            authorHandle: String(data.authorHandle || 'kodax'),
+            authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
+            type: (data.type as PostType) || 'thought',
+            content: String(data.content || ''),
+            mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
+            mediaChunkCount:
+              typeof data.mediaChunkCount === 'number' ? data.mediaChunkCount : undefined,
+            mediaMimeType: data.mediaMimeType ? String(data.mediaMimeType) : undefined,
+            gameTag: String(data.gameTag || 'Gaming'),
+            visibility: 'public' as const,
+            likeCount: Number(data.likeCount || 0),
+            commentCount: Number(data.commentCount || 0),
+            createdAtMs:
+              data.createdAt && typeof data.createdAt.toMillis === 'function'
+                ? data.createdAt.toMillis()
+                : Date.now(),
+          };
+        })
+        .filter((p) => p.authorId === activeStream.hostId);
+      setStreamerPosts(authorPosts);
+    } catch {
+      // Show cached basic profile cleanly if query fails
+    } finally {
+      setStreamerModalLoading(false);
+    }
+  };
+
+  const handleCreateStream = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUserId || !profile) {
+      onRequireAuth();
+      return;
+    }
+    const cleanTitle = streamTitle.trim();
+    if (!cleanTitle) return;
+
+    setCreatingStream(true);
+    const zegoRoomId = `kodax_${currentUserId.slice(0, 8)}_${Date.now()}`;
+
+    const streamPayload: Record<string, unknown> = {
+      hostId: currentUserId,
+      hostName: profile.displayName.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX),
+      hostHandle: profile.handle.slice(0, VALIDATION_LIMITS.HANDLE_MAX),
+      title: cleanTitle.slice(0, 120),
+      gameTitle: streamGame.trim().slice(0, 60) || 'Free Fire',
+      videoMode: 'zego',
+      streamSource,
+      startMuted,
+      allowComments: !disallowComments,
+      audience,
+      posterUrl: GENERATED_ASSETS.liveStreamStage,
+      zegoRoomId,
+      visibility: audience === 'private' ? 'private' : 'public',
+      isLive: true,
+      viewerCount: 1,
+      startedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (profile.avatarUrl && profile.avatarUrl.length <= VALIDATION_LIMITS.MEDIA_URL_MAX) {
+      streamPayload.hostAvatar = profile.avatarUrl;
+    }
+
+    try {
+      await addDoc(collection(db, 'streams'), streamPayload);
+      setStreamTitle('');
+      setStreamSource('camera');
+      setStartMuted(false);
+      setDisallowComments(false);
+      setAudience('everyone');
+      setGoLiveOpen(false);
+      setActiveIndex(0);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, 'streams');
+    } finally {
+      setCreatingStream(false);
+    }
+  };
+
+  const handleEndStream = async () => {
+    if (!currentUserId || !activeStream || activeStream.isStarter || !isHost) return;
+    const streamId = activeStream.id;
+
+    // Immediately clear local live state so nothing stale lingers
+    setComments([]);
+    setLiveNotice(null);
+    setLiveRoomViewerCount(null);
+    setActiveIndex(0);
+
+    try {
+      // Delete comments first while stream document still exists for host authorization checks
+      const commentsSnap = await getDocs(
+        query(collection(db, 'streams', streamId, 'comments'), limit(100))
+      );
+      if (!commentsSnap.empty) {
+        const batch = writeBatch(db);
+        commentsSnap.docs.forEach((commentDoc) => {
+          batch.delete(commentDoc.ref);
+        });
+        await batch.commit().catch(() => {});
+      }
+
+      await deleteDoc(doc(db, 'streams', streamId));
+    } catch (error) {
+      // Fallback: mark ended so client filter hides it immediately if delete fails
+      try {
+        await updateDoc(doc(db, 'streams', streamId), {
+          isLive: false,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        handleFirestoreError(error, OperationType.DELETE, `streams/${streamId}`);
+      }
+    }
+  };
+
+  return (
+    <div className="relative h-dvh w-full overflow-hidden bg-[#0A0A0C] text-white select-none">
+      {/* Poster / Fallback Stage */}
+      <motion.img
+        key={activeStream.id}
+        initial={{ opacity: 0.6, scale: 1.03 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.35 }}
+        src={activeStream.posterUrl}
+        alt={activeStream.title}
+        referrerPolicy="no-referrer"
+        className="absolute inset-0 w-full h-full object-cover"
+      />
+
+      {/* Real-Time Live WebRTC Stage */}
+      {hasRealZegoRoom &&
+        liveServiceReady &&
+        currentUserId &&
+        profile &&
+        activeStream.zegoRoomId &&
+        (isHost || activeStream.audience !== 'private') && (
+          <ZegoLiveStage
+            key={`${activeStream.zegoRoomId}_${isHost ? 'host' : 'audience'}_${liveRetryNonce}`}
+            roomId={activeStream.zegoRoomId}
+            isHost={isHost}
+            userId={currentUserId}
+            userName={profile.displayName}
+            streamSource={activeStream.streamSource || 'camera'}
+            initialMuted={Boolean(activeStream.startMuted)}
+            onStreamSourceChange={(nextSource) => {
+              if (!isHost || activeStream.isStarter) return;
+              void updateDoc(doc(db, 'streams', activeStream.id), {
+                streamSource: nextSource,
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }}
+            onStatusChange={(_status, msg) => {
+              setLiveNotice(msg || null);
+            }}
+            onViewerCountChange={(count) => setLiveRoomViewerCount(count)}
+            onLeaveRoom={() => {
+              if (isHost) void handleEndStream();
+            }}
+          />
+        )}
+
+      {/* Contrast Scrims */}
+      <div className="absolute inset-x-0 top-0 h-24 bg-gradient-to-b from-black/70 via-black/25 to-transparent pointer-events-none z-10" />
+      <div className="absolute inset-x-0 bottom-0 h-52 bg-gradient-to-t from-black/85 via-black/40 to-transparent pointer-events-none z-10" />
+
+      {/* Sign-in Prompt for Audience joining Live Room */}
+      {hasRealZegoRoom && !currentUserId && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center p-6 pointer-events-none">
+          <button
+            type="button"
+            onClick={onRequireAuth}
+            className="pointer-events-auto min-h-[48px] px-6 rounded-full bg-white text-[#0A0A0C] text-base font-bold flex items-center gap-2 shadow-2xl hover:bg-zinc-200 transition-colors"
+          >
+            <LogIn className="w-5 h-5" />
+            <span>
+              {activeStream.audience === 'gamers'
+                ? 'Sign in (Kodax Gamers Only)'
+                : 'Sign in to Watch Live Feed'}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Compact Top Overlay */}
+      <div className="relative z-20 px-3 pt-3 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          {onExitLive && (
+            <button
+              type="button"
+              onClick={onExitLive}
+              aria-label="Exit live"
+              className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          )}
+
+          {/* Streamer Profile Picture & Name (Tap to view streamer profile) */}
+          <button
+            type="button"
+            onClick={() => void handleOpenStreamerProfile()}
+            aria-label={`View ${activeStream.hostName} profile`}
+            className="flex items-center gap-2 min-w-0 bg-black/45 hover:bg-black/65 backdrop-blur-xl border border-white/15 rounded-full py-1 pl-1 pr-3 transition-colors text-left"
+          >
+            <div className="w-8 h-8 rounded-full bg-white text-[#0A0A0C] flex items-center justify-center text-[11px] font-bold shrink-0 overflow-hidden ring-1 ring-white/40">
+              {activeHostAvatar ? (
+                <img
+                  src={activeHostAvatar}
+                  alt={activeStream.hostName}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                activeStream.hostName.slice(0, 2).toUpperCase()
+              )}
+            </div>
+            <div className="min-w-0 flex items-center gap-1.5">
+              <span className="font-display text-xs sm:text-sm font-bold truncate text-white max-w-[96px] sm:max-w-[180px]">
+                {activeStream.hostName}
+              </span>
+              {activeStream.isLive && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-red-400 shrink-0">
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+                  LIVE
+                </span>
+              )}
+            </div>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Audience Count */}
+          <div
+            aria-label="Audience count"
+            className="h-9 px-2.5 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center gap-1 text-xs font-bold text-white"
+          >
+            <Eye className="w-3.5 h-3.5 text-white/80" />
+            <span className="font-mono-nums">
+              {formatCompactNumber(
+                liveRoomViewerCount && liveRoomViewerCount > activeStream.viewerCount
+                  ? liveRoomViewerCount
+                  : activeStream.viewerCount
+              )}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowChat((s) => !s)}
+            aria-label={showChat ? 'Hide live comments' : 'Show live comments'}
+            className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
+          >
+            {showChat ? (
+              <MessageSquare className="w-4 h-4" />
+            ) : (
+              <MessageSquareOff className="w-4 h-4" />
+            )}
+          </button>
+
+          {isHost && activeStream.isLive && !activeStream.isStarter ? (
+            <button
+              type="button"
+              onClick={() => void handleEndStream()}
+              className="h-9 px-3 rounded-full bg-red-600 text-white text-xs font-bold flex items-center gap-1 hover:bg-red-500 transition-colors whitespace-nowrap"
+            >
+              <StopCircle className="w-3.5 h-3.5" />
+              <span>End</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                if (!currentUserId) {
+                  onRequireAuth();
+                  return;
+                }
+                setGoLiveOpen(true);
+              }}
+              className="h-9 px-3 rounded-full bg-white text-[#0A0A0C] text-xs font-bold flex items-center gap-1 hover:bg-zinc-200 transition-colors whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Live</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Live Connection Notice / Retry Banner */}
+      {((!liveServiceReady && hasRealZegoRoom) || liveNotice) && (
+        <div className="relative z-20 px-3 mt-2 pr-14">
+          <div className="inline-flex flex-wrap items-center gap-2 rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 px-3 py-1.5 text-xs text-white/95 max-w-full">
+            <Radio className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="leading-snug">
+              {liveNotice || 'Live video service is currently unavailable.'}
+            </span>
+            {liveServiceReady && hasRealZegoRoom && liveNotice && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLiveNotice(null);
+                  setLiveRetryNonce((n) => n + 1);
+                }}
+                className="px-2.5 py-1 rounded-full bg-white text-[#0A0A0C] text-[11px] font-bold hover:bg-zinc-200 transition-colors shrink-0"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Slim Upper-Right Stream Switcher (clear of bottom-right controls) */}
+      {streams.length > 1 && (
+        <div className="absolute right-3 top-16 z-20 flex flex-col items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setActiveIndex((i) => (i - 1 + streams.length) % streams.length)}
+            aria-label="Previous live stream"
+            className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
+          >
+            <ChevronUp className="w-4 h-4" />
+          </button>
+          <span className="text-[11px] font-bold font-mono-nums text-white/85 px-1.5 py-0.5 rounded-full bg-black/40">
+            {activeIndex + 1}/{streams.length}
+          </span>
+          <button
+            type="button"
+            onClick={() => setActiveIndex((i) => (i + 1) % streams.length)}
+            aria-label="Next live stream"
+            className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
+          >
+            <ChevronDown className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* TikTok-style Boundary-Free Bottom Comments & Title Bar */}
+      <div className="absolute inset-x-0 bottom-3 pb-[env(safe-area-inset-bottom)] z-20 max-w-2xl mx-auto px-3.5 space-y-2">
+        {showChat && commentsAllowed && (
+          <div
+            ref={chatScrollRef}
+            className="max-h-32 sm:max-h-36 overflow-y-auto no-scrollbar space-y-1.5 pr-14"
+          >
+            {comments.map((c) => (
+              <div
+                key={c.id}
+                className="text-[13.5px] sm:text-sm leading-snug drop-shadow-[0_1.5px_6px_rgba(0,0,0,0.95)]"
+              >
+                <span className="font-bold text-white/80 mr-1.5">{c.authorName}</span>
+                <span className="text-white font-medium break-words">{c.text}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex items-center justify-between gap-2 pr-14">
+          <p className="text-xs sm:text-sm font-semibold text-white truncate drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
+            {activeStream.title} · {activeStream.gameTitle}
+            {activeStream.audience === 'private' ? ' · Private' : ''}
+          </p>
+        </div>
+
+        {commentsAllowed ? (
+          <form onSubmit={handleSendComment} className="flex items-center gap-2 max-w-md pr-12">
+            <input
+              type="text"
+              value={commentText}
+              onChange={(e) => setCommentText(e.target.value)}
+              maxLength={VALIDATION_LIMITS.LIVE_COMMENT_MAX}
+              placeholder={currentUserId ? 'Add comment...' : 'Sign in to comment...'}
+              className="flex-1 min-h-[42px] rounded-full bg-black/40 backdrop-blur-md px-4 text-sm text-white placeholder:text-white/65 focus:outline-none focus:ring-2 focus:ring-white/50"
+            />
+            <button
+              type="submit"
+              disabled={sending || !commentText.trim()}
+              aria-label="Send live comment"
+              className="w-[42px] h-[42px] rounded-full bg-white text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 disabled:opacity-45 transition-colors shrink-0"
+            >
+              <Send className="w-4 h-4" />
+            </button>
+          </form>
+        ) : (
+          <div className="flex items-center gap-3 pr-14 py-1">
+            <span className="text-xs font-medium text-white/80 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
+              Comments are turned off
+            </span>
+            {isHost && !activeStream.isStarter && (
+              <button
+                type="button"
+                onClick={() => void handleToggleAllowComments()}
+                className="text-xs font-bold text-white underline underline-offset-2 hover:text-white/80"
+              >
+                Enable comments
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Go Live Modal (with Screenshare, Mute, Disallow Comments, Audience) */}
+      <AnimatePresence>
+        {goLiveOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <motion.div
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              className="w-full sm:max-w-md max-h-[88dvh] flex flex-col bg-white text-[#0A0A0C] rounded-t-3xl sm:rounded-3xl p-6 space-y-4 shadow-2xl overflow-y-auto no-scrollbar"
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Radio className="w-5 h-5 text-[#0A0A0C]" />
+                  <h2 className="font-display text-xl font-bold">Start Live Stream</h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGoLiveOpen(false)}
+                  aria-label="Close"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-black/5"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleCreateStream} className="space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-zinc-600 mb-1.5">
+                    Stream Title
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={streamTitle}
+                    onChange={(e) => setStreamTitle(e.target.value)}
+                    maxLength={120}
+                    placeholder="Ranked Grind — Road to Grandmaster"
+                    className="w-full min-h-[46px] rounded-2xl bg-zinc-100 border border-black/10 px-4 text-base focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-zinc-600 mb-1.5">
+                    Game Title
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={streamGame}
+                    onChange={(e) => setStreamGame(e.target.value)}
+                    maxLength={60}
+                    className="w-full min-h-[46px] rounded-2xl bg-zinc-100 border border-black/10 px-4 text-base focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                  />
+                </div>
+
+                {/* Broadcast Source: Camera vs Screen Share */}
+                <div>
+                  <label className="block text-sm font-medium text-zinc-600 mb-1.5">
+                    Broadcast Source
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-zinc-100 rounded-2xl">
+                    <button
+                      type="button"
+                      onClick={() => setStreamSource('camera')}
+                      className={`min-h-[42px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                        streamSource === 'camera'
+                          ? 'bg-[#0A0A0C] text-white'
+                          : 'text-zinc-600 hover:text-[#0A0A0C]'
+                      }`}
+                    >
+                      <Video className="w-4 h-4" />
+                      <span>Camera</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStreamSource('screen')}
+                      className={`min-h-[42px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                        streamSource === 'screen'
+                          ? 'bg-[#0A0A0C] text-white'
+                          : 'text-zinc-600 hover:text-[#0A0A0C]'
+                      }`}
+                    >
+                      <MonitorUp className="w-4 h-4" />
+                      <span>Screenshare</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Audience */}
+                <div>
+                  <label className="block text-sm font-medium text-zinc-600 mb-1.5">
+                    Audience
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5 p-1 bg-zinc-100 rounded-2xl">
+                    {(
+                      [
+                        { id: 'everyone', label: 'Everyone', icon: Globe },
+                        { id: 'gamers', label: 'Gamers', icon: Users },
+                        { id: 'private', label: 'Only Me', icon: Lock },
+                      ] as { id: StreamAudience; label: string; icon: typeof Globe }[]
+                    ).map((opt) => {
+                      const Icon = opt.icon;
+                      const active = audience === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setAudience(opt.id)}
+                          className={`min-h-[40px] px-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                            active
+                              ? 'bg-[#0A0A0C] text-white'
+                              : 'text-zinc-600 hover:text-[#0A0A0C]'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5 shrink-0" />
+                          <span>{opt.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Toggles: Mute & Disallow Comments */}
+                <div className="space-y-2">
+                  <label className="flex items-center justify-between min-h-[48px] px-4 rounded-2xl bg-zinc-100 cursor-pointer">
+                    <span className="flex items-center gap-2.5 text-sm font-semibold text-[#0A0A0C]">
+                      <MicOff className="w-4 h-4 text-zinc-600" />
+                      <span>Start Muted</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={startMuted}
+                      onChange={() => setStartMuted((v) => !v)}
+                      className="w-4 h-4 accent-[#0A0A0C]"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between min-h-[48px] px-4 rounded-2xl bg-zinc-100 cursor-pointer">
+                    <span className="flex items-center gap-2.5 text-sm font-semibold text-[#0A0A0C]">
+                      <MessageSquareOff className="w-4 h-4 text-zinc-600" />
+                      <span>Disallow Comments</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={disallowComments}
+                      onChange={() => setDisallowComments((v) => !v)}
+                      className="w-4 h-4 accent-[#0A0A0C]"
+                    />
+                  </label>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={creatingStream || !streamTitle.trim()}
+                  className="w-full min-h-[50px] rounded-full bg-[#0A0A0C] text-white text-base font-bold hover:bg-zinc-800 disabled:opacity-50 transition-colors"
+                >
+                  {creatingStream ? 'Starting Broadcast...' : 'Go Live Now'}
+                </button>
+              </form>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Streamer Profile Modal (opened by tapping top-left streamer avatar) */}
+      <AnimatePresence>
+        {streamerModalOpen && streamerProfile && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <motion.div
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              className="w-full sm:max-w-md max-h-[86dvh] flex flex-col bg-white text-[#0A0A0C] rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl"
+            >
+              {/* Cover Banner */}
+              <div className="relative h-28 bg-zinc-900 shrink-0">
+                <img
+                  src={streamerProfile.coverUrl || GENERATED_ASSETS.profileCover}
+                  alt={streamerProfile.displayName}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-black/25" />
+                <button
+                  type="button"
+                  onClick={() => setStreamerModalOpen(false)}
+                  aria-label="Close streamer profile"
+                  className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/55 text-white flex items-center justify-center hover:bg-black/80 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto px-5 pb-6 no-scrollbar">
+                <div className="-mt-10 relative flex flex-col items-center text-center space-y-2.5">
+                  <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-xl font-display font-bold shadow-md">
+                    {streamerProfile.avatarUrl ? (
+                      <img
+                        src={streamerProfile.avatarUrl}
+                        alt={streamerProfile.displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      streamerProfile.displayName.slice(0, 2).toUpperCase()
+                    )}
+                  </div>
+
+                  <div>
+                    <h3 className="font-display text-xl font-bold text-[#0A0A0C]">
+                      {streamerProfile.displayName}
+                    </h3>
+                    <p className="text-sm text-zinc-500">@{streamerProfile.handle}</p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-zinc-600">
+                    {streamerProfile.favoriteGame && (
+                      <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-zinc-100 font-semibold text-[#0A0A0C]">
+                        <Gamepad2 className="w-3.5 h-3.5" />
+                        {streamerProfile.favoriteGame}
+                      </span>
+                    )}
+                    {streamerProfile.region && (
+                      <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-zinc-100 font-medium">
+                        <MapPin className="w-3.5 h-3.5" />
+                        {streamerProfile.region}
+                      </span>
+                    )}
+                  </div>
+
+                  {streamerProfile.bio && (
+                    <p className="text-sm text-zinc-700 leading-relaxed max-w-sm">
+                      {streamerProfile.bio}
+                    </p>
+                  )}
+
+                  {!activeStream.isStarter &&
+                    streamerProfile.uid !== currentUserId &&
+                    onStartDirectChat && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!currentUserId) {
+                            setStreamerModalOpen(false);
+                            onRequireAuth();
+                            return;
+                          }
+                          setStreamerModalOpen(false);
+                          onStartDirectChat({
+                            uid: streamerProfile.uid,
+                            displayName: streamerProfile.displayName,
+                            handle: streamerProfile.handle,
+                            avatarUrl: streamerProfile.avatarUrl,
+                            favoriteGame: streamerProfile.favoriteGame,
+                            searchable: true,
+                            updatedAtMs: Date.now(),
+                          });
+                        }}
+                        className="w-full min-h-[44px] rounded-full bg-[#0A0A0C] text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-zinc-800 transition-colors mt-1"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        <span>Message</span>
+                      </button>
+                    )}
+                </div>
+
+                {/* Streamer's Posts */}
+                <div className="mt-5 pt-4 border-t border-black/10 space-y-2.5">
+                  <p className="text-xs font-bold text-zinc-500 uppercase tracking-wider">
+                    Posts ({streamerPosts.length})
+                  </p>
+                  {streamerModalLoading ? (
+                    <p className="text-sm text-zinc-500 py-4 text-center">Loading posts...</p>
+                  ) : streamerPosts.length === 0 ? (
+                    <p className="text-sm text-zinc-500 py-4 text-center">
+                      No public posts shared yet.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {streamerPosts.slice(0, 9).map((post) => {
+                        const poster =
+                          post.type === 'video' ? getVideoPosterUrl(post.mediaUrl) : '';
+                        return (
+                          <div
+                            key={post.id}
+                            className="relative aspect-[3/4] rounded-xl overflow-hidden bg-zinc-900"
+                          >
+                            {post.type === 'image' && post.mediaUrl ? (
+                              <img
+                                src={optimizeMediaDeliveryUrl(post.mediaUrl, 'image')}
+                                alt={post.content}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : post.type === 'video' ? (
+                              <>
+                                {poster ? (
+                                  <img
+                                    src={poster}
+                                    alt={post.content}
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : post.mediaUrl ? (
+                                  <video
+                                    src={`${optimizeMediaDeliveryUrl(post.mediaUrl, 'video')}#t=0.1`}
+                                    muted
+                                    playsInline
+                                    preload="metadata"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <div className="w-full h-full bg-zinc-900 flex items-center justify-center">
+                                    <Play className="w-6 h-6 text-white/80" fill="currentColor" />
+                                  </div>
+                                )}
+                                <div className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/55 text-white flex items-center justify-center">
+                                  <Play className="w-3 h-3 ml-0.5" fill="currentColor" />
+                                </div>
+                              </>
+                            ) : (
+                              <div className="w-full h-full bg-zinc-100 p-2 flex items-center justify-center">
+                                <p className="text-[11px] font-medium text-[#0A0A0C] line-clamp-4">
+                                  {post.content}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
