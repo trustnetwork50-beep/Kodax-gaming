@@ -4,7 +4,7 @@
   :root {
     --font-display: 'Bricolage Grotesque', system-ui, -apple-system, sans-serif;
     --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
-    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+    --font-mono: 'DM Sans', system-ui, -apple-system, sans-serif;
   }
 
   html {
@@ -28,9 +28,10 @@
   }
 
   .font-mono-nums {
-    font-family: var(--font-mono);
+    font-family: var(--font-sans);
     font-variant-numeric: tabular-nums;
-    letter-spacing: -0.025em;
+    font-feature-settings: "zero" 0, "tnum" 1;
+    letter-spacing: -0.015em;
   }
 }
 

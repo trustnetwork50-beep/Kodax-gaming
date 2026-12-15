@@ -18,7 +18,6 @@ export const GENERATED_ASSETS = {
   liveStreamStage: '/src/assets/images/live_stream_stage_1797151138571.jpg',
   liveStreamTournament: '/src/assets/images/live_stream_tournament_1797151135588.jpg',
   communityBanner: '/src/assets/images/community_banner_tactical_1797151136529.jpg',
-  profileCover: '/src/assets/images/profile_cover_minimal_1797151136339.jpg',
 } as const;
 
 export const STARTER_POSTS: FeedPost[] = [
@@ -71,42 +70,7 @@ export const STARTER_POSTS: FeedPost[] = [
   },
 ];
 
-export const STARTER_STREAMS: LiveStream[] = [
-  {
-    id: 'starter-stream-stage',
-    hostId: 'kodax-curated',
-    hostName: 'Arena Main Feed',
-    hostHandle: 'kodax.live',
-    hostAvatar: GENERATED_ASSETS.feedEsportsArena,
-    title: 'Split Finals — Map 2 Tactical POV & Comms',
-    gameTitle: 'Valorant',
-    videoMode: 'tactical',
-    allowComments: true,
-    posterUrl: GENERATED_ASSETS.liveStreamStage,
-    visibility: 'public',
-    isLive: true,
-    viewerCount: 14280,
-    startedAtMs: Date.now() - 1000 * 60 * 42,
-    isStarter: true,
-  },
-  {
-    id: 'starter-stream-lan',
-    hostId: 'kodax-curated',
-    hostName: 'AET vs NOVA Broadcast',
-    hostHandle: 'lan.circuit',
-    hostAvatar: GENERATED_ASSETS.feedControllerMacro,
-    title: 'Grand Stage LAN Quarterfinals — Open Mic',
-    gameTitle: 'Apex Legends',
-    videoMode: 'tournament',
-    allowComments: true,
-    posterUrl: GENERATED_ASSETS.liveStreamTournament,
-    visibility: 'public',
-    isLive: true,
-    viewerCount: 8640,
-    startedAtMs: Date.now() - 1000 * 60 * 18,
-    isStarter: true,
-  },
-];
+export const STARTER_STREAMS: LiveStream[] = [];
 
 export async function ensureStarterContentOnFirstSignIn(
   uid: string,
@@ -121,14 +85,10 @@ export async function ensureStarterContentOnFirstSignIn(
 
     const postRef1 = doc(db, 'posts', 'starter-post-setup');
     const postRef2 = doc(db, 'posts', 'starter-post-pad');
-    const streamRef1 = doc(db, 'streams', 'starter-stream-stage');
-    const streamRef2 = doc(db, 'streams', 'starter-stream-lan');
 
-    const [p1Snap, p2Snap, s1Snap, s2Snap] = await Promise.all([
+    const [p1Snap, p2Snap] = await Promise.all([
       getDoc(postRef1),
       getDoc(postRef2),
-      getDoc(streamRef1),
-      getDoc(streamRef2),
     ]);
 
     const batch = writeBatch(db);
@@ -170,42 +130,6 @@ export async function ensureStarterContentOnFirstSignIn(
         likeCount: 0,
         commentCount: 0,
         createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      writeCount += 1;
-    }
-
-    if (!s1Snap.exists()) {
-      batch.set(streamRef1, {
-        hostId: uid,
-        hostName: 'Arena Main Feed',
-        hostHandle: 'kodax.live',
-        title: 'Split Finals — Map 2 Tactical POV & Comms',
-        gameTitle: 'Valorant',
-        videoMode: 'tactical',
-        posterUrl: GENERATED_ASSETS.liveStreamStage,
-        visibility: 'public',
-        isLive: true,
-        viewerCount: 1,
-        startedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      writeCount += 1;
-    }
-
-    if (!s2Snap.exists()) {
-      batch.set(streamRef2, {
-        hostId: uid,
-        hostName: 'AET vs NOVA Broadcast',
-        hostHandle: 'lan.circuit',
-        title: 'Grand Stage LAN Quarterfinals — Open Mic',
-        gameTitle: 'Apex Legends',
-        videoMode: 'tournament',
-        posterUrl: GENERATED_ASSETS.liveStreamTournament,
-        visibility: 'public',
-        isLive: true,
-        viewerCount: 1,
-        startedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       writeCount += 1;

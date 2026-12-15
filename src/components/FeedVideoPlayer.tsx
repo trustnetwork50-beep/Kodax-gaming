@@ -1,6 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { collection, onSnapshot, orderBy, query } from 'firebase/firestore';
-import { Film, Maximize2, Pause, Play, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  Film,
+  Maximize2,
+  Pause,
+  Play,
+  RotateCcw,
+  RotateCw,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
 import { db } from '../firebase';
 import { optimizeMediaDeliveryUrl } from '../utils/cloudinary';
 
@@ -19,6 +29,15 @@ function formatVideoTime(sec: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+function parseTrimFragment(url?: string): { start: number; end: number | null } {
+  if (!url) return { start: 0, end: null };
+  const match = url.match(/#t=(\d+(?:\.\d+)?)(?:,(\d+(?:\.\d+)?))?/i);
+  if (!match) return { start: 0, end: null };
+  const start = Math.max(0, Number(match[1]) || 0);
+  const end = match[2] ? Math.max(start + 0.5, Number(match[2]) || 0) : null;
+  return { start, end };
+}
+
 export function FeedVideoPlayer({
   postId,
   mediaUrl,
@@ -26,6 +45,7 @@ export function FeedVideoPlayer({
   className = 'w-full h-full object-cover',
 }: FeedVideoPlayerProps) {
   const optimizedInitial = mediaUrl ? optimizeMediaDeliveryUrl(mediaUrl, 'video') : '';
+  const trimBounds = parseTrimFragment(mediaUrl);
   const [resolvedSrc, setResolvedSrc] = useState<string>(optimizedInitial);
   const [loadingChunks, setLoadingChunks] = useState<boolean>(
     !mediaUrl && mediaChunkCount > 0
@@ -41,6 +61,7 @@ export function FeedVideoPlayer({
   const [duration, setDuration] = useState(0);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
+  const [isScrubbing, setIsScrubbing] = useState(false);
 
   const clearHideTimer = useCallback(() => {
     if (hideTimerRef.current !== null) {
@@ -58,7 +79,7 @@ export function FeedVideoPlayer({
       }
       hideTimerRef.current = window.setTimeout(() => {
         setControlsVisible(false);
-      }, 2200);
+      }, 2400);
     },
     [clearHideTimer]
   );
@@ -201,16 +222,36 @@ export function FeedVideoPlayer({
     scheduleAutoHide(!vid.paused);
   };
 
-  const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
-    e.stopPropagation();
+  const minBound = trimBounds.start;
+  const maxBound =
+    trimBounds.end !== null && duration > 0
+      ? Math.min(trimBounds.end, duration)
+      : trimBounds.end ?? duration;
+
+  const seekToTime = (nextTime: number) => {
     const vid = videoRef.current;
-    if (!vid || !duration) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    vid.currentTime = ratio * duration;
-    setCurrentTime(vid.currentTime);
+    if (!vid) return;
+    const upper = maxBound > minBound ? maxBound : duration || 0;
+    const clamped = Math.max(minBound, Math.min(upper, nextTime));
+    vid.currentTime = clamped;
+    setCurrentTime(clamped);
     setControlsVisible(true);
     scheduleAutoHide(!vid.paused);
+  };
+
+  const handleSeekBy = (e: React.MouseEvent, deltaSec: number) => {
+    e.stopPropagation();
+    const vid = videoRef.current;
+    if (!vid) return;
+    seekToTime(vid.currentTime + deltaSec);
+  };
+
+  const handleRangeScrub = (e: React.ChangeEvent<HTMLInputElement>) => {
+    e.stopPropagation();
+    const nextVal = Number(e.target.value);
+    if (Number.isFinite(nextVal)) {
+      seekToTime(nextVal);
+    }
   };
 
   if (loadingChunks || !resolvedSrc) {
@@ -224,8 +265,11 @@ export function FeedVideoPlayer({
     );
   }
 
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
-  const overlayShown = controlsVisible || !isPlaying;
+  const effectiveDuration = Math.max(0, maxBound - minBound);
+  const relativeCurrent = Math.max(0, currentTime - minBound);
+  const progressPct =
+    effectiveDuration > 0 ? Math.min(100, (relativeCurrent / effectiveDuration) * 100) : 0;
+  const overlayShown = controlsVisible || !isPlaying || isScrubbing;
 
   return (
     <>
@@ -250,8 +294,21 @@ export function FeedVideoPlayer({
             clearHideTimer();
             setControlsVisible(true);
           }}
-          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+          onTimeUpdate={(e) => {
+            if (isScrubbing) return;
+            const vid = e.currentTarget;
+            if (trimBounds.end !== null && vid.currentTime >= trimBounds.end) {
+              vid.currentTime = trimBounds.start;
+            }
+            setCurrentTime(vid.currentTime);
+          }}
+          onLoadedMetadata={(e) => {
+            const vid = e.currentTarget;
+            setDuration(vid.duration || 0);
+            if (trimBounds.start > 0 && vid.currentTime < trimBounds.start) {
+              vid.currentTime = trimBounds.start;
+            }
+          }}
           className={className}
         />
 
@@ -261,10 +318,20 @@ export function FeedVideoPlayer({
             overlayShown ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
-          <div className="absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/70 via-black/25 to-transparent pointer-events-none" />
+          <div className="absolute inset-x-0 bottom-0 h-24 bg-gradient-to-t from-black/80 via-black/30 to-transparent pointer-events-none" />
 
-          {/* Centered Play/Pause Button */}
-          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+          {/* Centered Seek Backward (-10s) / Play-Pause / Seek Forward (+10s) */}
+          <div className="absolute inset-0 flex items-center justify-center gap-4 pointer-events-none">
+            <button
+              type="button"
+              onClick={(e) => handleSeekBy(e, -10)}
+              aria-label="Rewind 10 seconds"
+              className="pointer-events-auto relative w-11 h-11 rounded-full bg-black/55 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-lg active:scale-95 transition-transform"
+            >
+              <RotateCcw className="w-5 h-5" />
+              <span className="absolute text-[9px] font-bold font-mono-nums pt-0.5">10</span>
+            </button>
+
             <button
               type="button"
               onClick={handleTogglePlayPause}
@@ -277,13 +344,23 @@ export function FeedVideoPlayer({
                 <Play className="w-6 h-6 ml-0.5" fill="currentColor" />
               )}
             </button>
+
+            <button
+              type="button"
+              onClick={(e) => handleSeekBy(e, 10)}
+              aria-label="Forward 10 seconds"
+              className="pointer-events-auto relative w-11 h-11 rounded-full bg-black/55 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-lg active:scale-95 transition-transform"
+            >
+              <RotateCw className="w-5 h-5" />
+              <span className="absolute text-[9px] font-bold font-mono-nums pt-0.5">10</span>
+            </button>
           </div>
 
           {/* Bottom Time Pill + Mute + Fullscreen */}
-          <div className="absolute inset-x-3 bottom-3.5 flex items-center justify-between gap-2 z-10">
+          <div className="absolute inset-x-3 bottom-6 flex items-center justify-between gap-2 z-10">
             <div className="px-2.5 py-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15 text-[11px] font-semibold text-white/95 font-mono-nums pointer-events-none">
-              {formatVideoTime(currentTime)}
-              {duration > 0 ? ` / ${formatVideoTime(duration)}` : ''}
+              {formatVideoTime(relativeCurrent)}
+              {effectiveDuration > 0 ? ` / ${formatVideoTime(effectiveDuration)}` : ''}
             </div>
 
             <div className="flex items-center gap-1.5">
@@ -311,22 +388,53 @@ export function FeedVideoPlayer({
             </div>
           </div>
 
-          {/* Interactive Scrubber Bar */}
+          {/* Interactive Draggable Scrubber Bar */}
           <div
-            onClick={handleSeek}
-            role="slider"
-            aria-label="Video progress"
-            aria-valuenow={Math.round(progressPct)}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            className="absolute inset-x-0 bottom-0 h-3.5 flex items-end cursor-pointer z-20"
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            className="absolute inset-x-3 bottom-1.5 h-5 flex items-center z-20"
           >
-            <div className="w-full h-[3px] bg-white/25 overflow-hidden">
+            <div className="relative w-full h-1 rounded-full bg-white/30">
               <div
-                className="h-full bg-white transition-[width] duration-75"
+                className="h-full rounded-full bg-white"
                 style={{ width: `${progressPct}%` }}
               />
+              <div
+                className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white shadow-md pointer-events-none"
+                style={{ left: `${progressPct}%` }}
+              />
             </div>
+            <input
+              type="range"
+              aria-label="Seek video timeline"
+              min={minBound}
+              max={maxBound > minBound ? maxBound : duration || 1}
+              step={0.1}
+              value={Math.min(maxBound || duration || 1, Math.max(minBound, currentTime))}
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                setIsScrubbing(true);
+                clearHideTimer();
+              }}
+              onMouseUp={(e) => {
+                e.stopPropagation();
+                setIsScrubbing(false);
+                scheduleAutoHide(isPlaying);
+              }}
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                setIsScrubbing(true);
+                clearHideTimer();
+              }}
+              onTouchEnd={(e) => {
+                e.stopPropagation();
+                setIsScrubbing(false);
+                scheduleAutoHide(isPlaying);
+              }}
+              onChange={handleRangeScrub}
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+            />
           </div>
         </div>
       </div>

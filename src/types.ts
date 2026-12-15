@@ -13,6 +13,8 @@ export const VALIDATION_LIMITS = {
   MEDIA_URL_MAX: 200000,
 } as const;
 
+export type DmPrivacy = 'everyone' | 'mutuals';
+
 export interface UserProfile {
   uid: string;
   displayName: string;
@@ -24,6 +26,7 @@ export interface UserProfile {
   region?: string;
   experienceLevel?: string;
   playStyle?: string;
+  dmPrivacy?: DmPrivacy;
   onboardingCompleted?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -35,8 +38,17 @@ export interface GamerDirectoryEntry {
   handle: string;
   avatarUrl?: string;
   favoriteGame?: string;
+  dmPrivacy?: DmPrivacy;
   searchable: true;
   updatedAtMs: number;
+}
+
+export interface FollowRecord {
+  uid: string;
+  displayName: string;
+  handle: string;
+  avatarUrl?: string;
+  createdAtMs: number;
 }
 
 export interface UserSettings {
@@ -48,7 +60,7 @@ export interface UserSettings {
   updatedAt?: unknown;
 }
 
-export type NotificationType = 'like' | 'comment' | 'live' | 'message';
+export type NotificationType = 'like' | 'comment' | 'live' | 'message' | 'follow';
 
 export interface UserNotification {
   id: string;
@@ -74,6 +86,7 @@ export interface FeedPost {
   authorAvatar?: string;
   type: PostType;
   content: string;
+  thoughtBg?: string;
   mediaUrl?: string;
   mediaChunkCount?: number;
   mediaMimeType?: string;
@@ -93,6 +106,9 @@ export interface PostComment {
   authorHandle: string;
   authorAvatar?: string;
   text: string;
+  parentCommentId?: string;
+  replyToAuthorHandle?: string;
+  replyToSnippet?: string;
   createdAtMs: number;
 }
 
@@ -133,14 +149,20 @@ export interface LiveComment {
 
 export type ChatThreadType = 'direct' | 'group';
 export type ChatMemberRole = 'admin' | 'member';
-export type ChatMessageType = 'text' | 'image' | 'video';
+export type ChatMessageType = 'text' | 'image' | 'video' | 'audio';
 
 export interface ChatThread {
   id: string;
   type: ChatThreadType;
   name: string;
+  description?: string;
   avatarUrl?: string;
   isPublicGroup: boolean;
+  onlyAdminsCanSend?: boolean;
+  onlyAdminsCanEditInfo?: boolean;
+  approveNewMembers?: boolean;
+  inviteLinkEnabled?: boolean;
+  inviteCode?: string;
   createdBy: string;
   participantIds: string[];
   adminIds: string[];
@@ -176,4 +198,71 @@ export interface ChatMessage {
   replyToSender?: string;
   replyToSnippet?: string;
   createdAtMs: number;
+  editedAtMs?: number;
+}
+
+export type TournamentFormat = '1v1' | 'squad';
+export type TournamentStatus = 'open' | 'active' | 'completed';
+export type TournamentMatchStatus = 'pending' | 'live' | 'completed';
+
+export interface Tournament {
+  id: string;
+  title: string;
+  gameTitle: string;
+  format: TournamentFormat;
+  maxParticipants: number;
+  participantIds: string[];
+  participantCount: number;
+  organizerId: string;
+  organizerName: string;
+  organizerHandle: string;
+  organizerAvatar?: string;
+  prizeText?: string;
+  rulesText?: string;
+  scheduledAtText: string;
+  status: TournamentStatus;
+  visibility: 'public';
+  championId?: string;
+  championName?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface TournamentParticipant {
+  userId: string;
+  tournamentId: string;
+  displayName: string;
+  handle: string;
+  avatarUrl?: string;
+  teamName?: string;
+  seed: number;
+  joinedAtMs: number;
+}
+
+export interface TournamentMatch {
+  id: string;
+  tournamentId: string;
+  round: number;
+  roundLabel: string;
+  matchIndex: number;
+  playerAId?: string;
+  playerAName?: string;
+  playerBId?: string;
+  playerBName?: string;
+  scoreA?: number;
+  scoreB?: number;
+  winnerId?: string;
+  winnerName?: string;
+  roomCode?: string;
+  liveStreamId?: string;
+  proofUrl?: string;
+  proofSubmittedBy?: string;
+  proofSubmittedByName?: string;
+  proofNote?: string;
+  proofSubmittedAtMs?: number;
+  approvedByEmail?: string;
+  approvedAtMs?: number;
+  status: TournamentMatchStatus;
+  createdAtMs: number;
+  updatedAtMs: number;
 }

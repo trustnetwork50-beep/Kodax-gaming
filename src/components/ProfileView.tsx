@@ -14,25 +14,33 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowLeft,
+  Award,
   Bookmark,
   Camera,
   Check,
   Gamepad2,
   Grid3X3,
   Heart,
+  Lock,
   LogIn,
   LogOut,
   MapPin,
+  MessageCircle,
   Play,
   Settings,
-  Sparkles,
+  UserCheck,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { db, handleFirestoreError, OperationType, signOutUser } from '../firebase';
-import { GENERATED_ASSETS, STARTER_POSTS } from '../data/starterData';
+import { STARTER_POSTS } from '../data/starterData';
 import {
+  DmPrivacy,
   FeedPost,
+  FollowRecord,
+  GamerDirectoryEntry,
   PostType,
   UserProfile,
   UserSettings,
@@ -43,7 +51,9 @@ import {
   optimizeMediaDeliveryUrl,
   uploadToCloudinary,
 } from '../utils/cloudinary';
+import { canStartDirectMessage, followUser, unfollowUser } from '../utils/follows';
 import { formatCompactNumber, formatRelativeTime } from '../utils/media';
+import { getThoughtTheme } from '../utils/thoughtThemes';
 import { FeedVideoPlayer } from './FeedVideoPlayer';
 
 interface ProfileViewProps {
@@ -51,6 +61,7 @@ interface ProfileViewProps {
   profile: UserProfile | null;
   onRequireAuth: () => void;
   onProfileUpdated: (updated: UserProfile) => void;
+  onStartDirectChat?: (gamer: GamerDirectoryEntry) => void;
 }
 
 type ProfileTab = 'grid' | 'liked' | 'saved';
@@ -60,14 +71,20 @@ export function ProfileView({
   profile,
   onRequireAuth,
   onProfileUpdated,
+  onStartDirectChat,
 }: ProfileViewProps) {
   const [tab, setTab] = useState<ProfileTab>('grid');
   const [userPosts, setUserPosts] = useState<FeedPost[]>([]);
   const [likedPosts, setLikedPosts] = useState<FeedPost[]>([]);
   const [savedPosts, setSavedPosts] = useState<FeedPost[]>([]);
+  const [followers, setFollowers] = useState<FollowRecord[]>([]);
+  const [following, setFollowing] = useState<FollowRecord[]>([]);
+  const [followListTab, setFollowListTab] = useState<'followers' | 'following' | null>(null);
+  const [followBusyUid, setFollowBusyUid] = useState<string | null>(null);
+  const [followNotice, setFollowNotice] = useState<string | null>(null);
+
   const [selectedPost, setSelectedPost] = useState<FeedPost | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [uploadingCover, setUploadingCover] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
 
   // Editable profile fields
@@ -78,6 +95,7 @@ export function ProfileView({
   const [experienceLevel, setExperienceLevel] = useState('');
   const [playStyle, setPlayStyle] = useState('');
   const [region, setRegion] = useState('');
+  const [dmPrivacy, setDmPrivacy] = useState<DmPrivacy>('everyone');
 
   // Private settings
   const [streamQuality, setStreamQuality] = useState<'Auto' | '1080p60' | '720p'>('Auto');
@@ -89,7 +107,6 @@ export function ProfileView({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const coverInputRef = useRef<HTMLInputElement | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -101,6 +118,7 @@ export function ProfileView({
     setExperienceLevel(profile.experienceLevel || '');
     setPlayStyle(profile.playStyle || '');
     setRegion(profile.region || '');
+    setDmPrivacy(profile.dmPrivacy === 'mutuals' ? 'mutuals' : 'everyone');
   }, [profile]);
 
   useEffect(() => {
@@ -206,6 +224,7 @@ export function ProfileView({
             authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
             type: (data.type as PostType) || 'thought',
             content: String(data.content || ''),
+            thoughtBg: data.thoughtBg ? String(data.thoughtBg) : undefined,
             mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
             mediaChunkCount:
               typeof data.mediaChunkCount === 'number' ? data.mediaChunkCount : undefined,
@@ -234,14 +253,84 @@ export function ProfileView({
     };
   }, [currentUserId]);
 
-  const handleUploadImage = async (
-    file: File,
-    field: 'coverUrl' | 'avatarUrl'
-  ) => {
+  // Subscribe to Followers & Following subcollections
+  useEffect(() => {
+    if (!currentUserId) {
+      setFollowers([]);
+      setFollowing([]);
+      return;
+    }
+
+    const unsubFollowers = onSnapshot(
+      query(
+        collection(db, 'users', currentUserId, 'followers'),
+        where('userId', '==', currentUserId),
+        limit(200)
+      ),
+      (snap) => {
+        setFollowers(
+          snap.docs
+            .map((d) => {
+              const data = d.data();
+              return {
+                uid: String(data.followerId || d.id),
+                displayName: String(data.displayName || 'Player'),
+                handle: String(data.handle || 'kodax'),
+                avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
+                createdAtMs:
+                  data.createdAt && typeof data.createdAt.toMillis === 'function'
+                    ? data.createdAt.toMillis()
+                    : Date.now(),
+              };
+            })
+            .sort((a, b) => b.createdAtMs - a.createdAtMs)
+        );
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, `users/${currentUserId}/followers`);
+      }
+    );
+
+    const unsubFollowing = onSnapshot(
+      query(
+        collection(db, 'users', currentUserId, 'following'),
+        where('userId', '==', currentUserId),
+        limit(200)
+      ),
+      (snap) => {
+        setFollowing(
+          snap.docs
+            .map((d) => {
+              const data = d.data();
+              return {
+                uid: String(data.targetUserId || d.id),
+                displayName: String(data.displayName || 'Player'),
+                handle: String(data.handle || 'kodax'),
+                avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
+                createdAtMs:
+                  data.createdAt && typeof data.createdAt.toMillis === 'function'
+                    ? data.createdAt.toMillis()
+                    : Date.now(),
+              };
+            })
+            .sort((a, b) => b.createdAtMs - a.createdAtMs)
+        );
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, `users/${currentUserId}/following`);
+      }
+    );
+
+    return () => {
+      unsubFollowers();
+      unsubFollowing();
+    };
+  }, [currentUserId]);
+
+  const handleUploadImage = async (file: File) => {
     if (!currentUserId || !profile) return;
     setErrorMsg(null);
-    if (field === 'coverUrl') setUploadingCover(true);
-    else setUploadingAvatar(true);
+    setUploadingAvatar(true);
 
     try {
       const uploaded = await uploadToCloudinary(file, {
@@ -249,24 +338,23 @@ export function ProfileView({
         resourceType: 'image',
       });
       await updateDoc(doc(db, 'users', currentUserId), {
-        [field]: uploaded.secureUrl,
+        avatarUrl: uploaded.secureUrl,
         updatedAt: serverTimestamp(),
       });
-      if (field === 'avatarUrl') {
-        const dirPayload: Record<string, unknown> = {
-          uid: currentUserId,
-          displayName: profile.displayName.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX),
-          handle: profile.handle.slice(0, VALIDATION_LIMITS.HANDLE_MAX),
-          avatarUrl: uploaded.secureUrl,
-          searchable: true,
-          updatedAt: serverTimestamp(),
-        };
-        if (profile.favoriteGame) dirPayload.favoriteGame = profile.favoriteGame;
-        await setDoc(doc(db, 'gamerDirectory', currentUserId), dirPayload, { merge: true });
-      }
+      const dirPayload: Record<string, unknown> = {
+        uid: currentUserId,
+        displayName: profile.displayName.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX),
+        handle: profile.handle.slice(0, VALIDATION_LIMITS.HANDLE_MAX),
+        avatarUrl: uploaded.secureUrl,
+        searchable: true,
+        updatedAt: serverTimestamp(),
+      };
+      if (profile.favoriteGame) dirPayload.favoriteGame = profile.favoriteGame;
+      await setDoc(doc(db, 'gamerDirectory', currentUserId), dirPayload, { merge: true });
+
       onProfileUpdated({
         ...profile,
-        [field]: uploaded.secureUrl,
+        avatarUrl: uploaded.secureUrl,
       });
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('{')) {
@@ -274,7 +362,6 @@ export function ProfileView({
       }
       setErrorMsg(err instanceof Error ? err.message : 'Failed to update image. Please try again.');
     } finally {
-      setUploadingCover(false);
       setUploadingAvatar(false);
     }
   };
@@ -316,6 +403,7 @@ export function ProfileView({
         experienceLevel: cleanExp,
         playStyle: cleanStyle,
         region: cleanRegion,
+        dmPrivacy,
         onboardingCompleted: true,
         updatedAt: serverTimestamp(),
       });
@@ -324,6 +412,7 @@ export function ProfileView({
         uid: currentUserId,
         displayName: cleanName,
         handle: cleanHandle,
+        dmPrivacy,
         searchable: true,
         updatedAt: serverTimestamp(),
       };
@@ -355,6 +444,7 @@ export function ProfileView({
         experienceLevel: cleanExp,
         playStyle: cleanStyle,
         region: cleanRegion,
+        dmPrivacy,
         onboardingCompleted: true,
       });
 
@@ -367,22 +457,12 @@ export function ProfileView({
     }
   };
 
-  // Signed-out TikTok-style Centered Preview
+  // Signed-out TikTok-style Centered Preview (no cover image)
   if (!currentUserId || !profile) {
     return (
       <div className="max-w-2xl mx-auto px-4 pt-3 pb-24">
-        <div className="glass-surface rounded-3xl overflow-hidden text-center pb-8">
-          <div className="relative h-40 sm:h-48 bg-zinc-200">
-            <img
-              src={GENERATED_ASSETS.profileCover}
-              alt="Kodax gamer cover"
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-cover"
-            />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-transparent" />
-          </div>
-
-          <div className="-mt-12 relative flex flex-col items-center px-6 space-y-3">
+        <div className="glass-surface rounded-3xl overflow-hidden text-center pt-8 pb-8">
+          <div className="relative flex flex-col items-center px-6 space-y-3">
             <div className="w-24 h-24 rounded-full bg-[#0A0A0C] text-white border-4 border-white flex items-center justify-center shadow-lg font-display text-2xl font-bold">
               KX
             </div>
@@ -393,7 +473,7 @@ export function ProfileView({
               <p className="text-sm text-zinc-500">@gamer</p>
             </div>
             <p className="text-base text-zinc-600 max-w-sm leading-relaxed">
-              Sign in with Google to customize your cover photo, profile picture, post grid, and stream preferences.
+              Sign in to customize your profile picture, post grid, and stream preferences.
             </p>
             <button
               type="button"
@@ -401,7 +481,7 @@ export function ProfileView({
               className="min-h-[48px] px-7 rounded-xl bg-[#0A0A0C] text-white text-base font-semibold inline-flex items-center gap-2 hover:bg-zinc-800 transition-colors"
             >
               <LogIn className="w-4 h-4" />
-              <span>Sign in with Google</span>
+              <span>Sign In</span>
             </button>
           </div>
         </div>
@@ -410,22 +490,61 @@ export function ProfileView({
   }
 
   const totalLikes = userPosts.reduce((sum, p) => sum + p.likeCount, 0);
+  const followerIdSet = new Set(followers.map((f) => f.uid));
+  const followingIdSet = new Set(following.map((f) => f.uid));
   const gridPosts =
     tab === 'liked' ? likedPosts : tab === 'saved' ? savedPosts : userPosts;
 
+  const handleToggleFollow = async (target: FollowRecord) => {
+    if (!currentUserId || !profile || followBusyUid === target.uid) return;
+    setFollowBusyUid(target.uid);
+    try {
+      if (followingIdSet.has(target.uid)) {
+        await unfollowUser(currentUserId, target.uid);
+      } else {
+        await followUser(currentUserId, profile, target);
+      }
+    } finally {
+      setFollowBusyUid(null);
+    }
+  };
+
+  const handleMessageFromFollowList = async (person: FollowRecord) => {
+    if (!currentUserId || !onStartDirectChat) return;
+    setFollowNotice(null);
+    const isMutual = followerIdSet.has(person.uid) && followingIdSet.has(person.uid);
+
+    let targetDmPrivacy: DmPrivacy = 'everyone';
+    try {
+      const snap = await getDoc(doc(db, 'users', person.uid));
+      if (snap.exists() && snap.data().dmPrivacy === 'mutuals') {
+        targetDmPrivacy = 'mutuals';
+      }
+    } catch {
+      // ignore fallback
+    }
+
+    if (!canStartDirectMessage(targetDmPrivacy, isMutual)) {
+      setFollowNotice(
+        `@${person.handle} only accepts new DMs from Mutual Follows. Follow each other to chat.`
+      );
+      return;
+    }
+
+    setFollowListTab(null);
+    onStartDirectChat({
+      uid: person.uid,
+      displayName: person.displayName,
+      handle: person.handle,
+      avatarUrl: person.avatarUrl,
+      dmPrivacy: targetDmPrivacy,
+      searchable: true,
+      updatedAtMs: Date.now(),
+    });
+  };
+
   return (
     <div className="max-w-3xl mx-auto px-0 sm:px-4 pt-0 sm:pt-3 pb-24 space-y-3.5">
-      <input
-        ref={coverInputRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          e.target.value = '';
-          if (f) void handleUploadImage(f, 'coverUrl');
-        }}
-      />
       <input
         ref={avatarInputRef}
         type="file"
@@ -434,34 +553,14 @@ export function ProfileView({
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = '';
-          if (f) void handleUploadImage(f, 'avatarUrl');
+          if (f) void handleUploadImage(f);
         }}
       />
 
-      {/* TikTok-Inspired Centered Profile Header with Cover Banner */}
-      <div className="bg-white/85 backdrop-blur-xl sm:glass-surface sm:rounded-3xl overflow-hidden pb-6">
-        {/* Cover Image */}
-        <div className="relative h-36 sm:h-44 bg-zinc-200">
-          <img
-            src={profile.coverUrl || GENERATED_ASSETS.profileCover}
-            alt="Profile cover"
-            referrerPolicy="no-referrer"
-            className="w-full h-full object-cover"
-          />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/45 via-transparent to-transparent pointer-events-none" />
-          <button
-            type="button"
-            disabled={uploadingCover}
-            onClick={() => coverInputRef.current?.click()}
-            className="absolute top-3 right-3 min-h-[38px] px-3.5 rounded-full glass-dark-overlay text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-black/75 transition-colors disabled:opacity-70"
-          >
-            <Camera className="w-4 h-4" />
-            <span>Cover</span>
-          </button>
-        </div>
-
+      {/* TikTok-Inspired Centered Profile Header (No Cover Image) */}
+      <div className="bg-white/85 backdrop-blur-xl sm:glass-surface sm:rounded-3xl overflow-hidden pt-7 pb-6">
         {/* Centered Avatar + Handle + Stats + Actions + Bio */}
-        <div className="-mt-12 relative flex flex-col items-center text-center px-5 space-y-3">
+        <div className="relative flex flex-col items-center text-center px-5 space-y-3">
           <div className="relative">
             <div className="w-24 h-24 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-2xl font-display font-bold shadow-md">
               {profile.avatarUrl ? (
@@ -493,25 +592,45 @@ export function ProfileView({
             <p className="text-sm font-medium text-zinc-500">@{profile.handle}</p>
           </div>
 
-          {/* TikTok 3-Column Metrics */}
-          <div className="grid grid-cols-3 divide-x divide-black/10 w-full max-w-sm py-1">
-            <div className="px-2">
+          {/* 4-Column Metrics: Followers | Following | Posts | Likes */}
+          <div className="grid grid-cols-4 divide-x divide-black/10 w-full max-w-md py-1">
+            <button
+              type="button"
+              onClick={() => {
+                setFollowNotice(null);
+                setFollowListTab('followers');
+              }}
+              className="px-2 rounded-l-xl hover:bg-black/5 py-1 transition-colors"
+            >
+              <div className="text-lg font-bold text-[#0A0A0C] font-mono-nums">
+                {formatCompactNumber(followers.length)}
+              </div>
+              <div className="text-xs font-medium text-zinc-500">Followers</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFollowNotice(null);
+                setFollowListTab('following');
+              }}
+              className="px-2 hover:bg-black/5 py-1 transition-colors"
+            >
+              <div className="text-lg font-bold text-[#0A0A0C] font-mono-nums">
+                {formatCompactNumber(following.length)}
+              </div>
+              <div className="text-xs font-medium text-zinc-500">Following</div>
+            </button>
+            <div className="px-2 py-1">
               <div className="text-lg font-bold text-[#0A0A0C] font-mono-nums">
                 {formatCompactNumber(userPosts.length)}
               </div>
               <div className="text-xs font-medium text-zinc-500">Posts</div>
             </div>
-            <div className="px-2">
+            <div className="px-2 py-1">
               <div className="text-lg font-bold text-[#0A0A0C] font-mono-nums">
                 {formatCompactNumber(totalLikes)}
               </div>
               <div className="text-xs font-medium text-zinc-500">Likes</div>
-            </div>
-            <div className="px-2">
-              <div className="text-lg font-bold text-[#0A0A0C] font-mono-nums">
-                {formatCompactNumber(savedPosts.length)}
-              </div>
-              <div className="text-xs font-medium text-zinc-500">Saved</div>
             </div>
           </div>
 
@@ -553,7 +672,7 @@ export function ProfileView({
                 )}
                 {profile.experienceLevel && (
                   <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-zinc-100">
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Award className="w-3.5 h-3.5" />
                     {profile.experienceLevel}
                   </span>
                 )}
@@ -675,11 +794,18 @@ export function ProfileView({
                       </div>
                     </>
                   ) : (
-                    <div className="w-full h-full bg-gradient-to-br from-zinc-50 to-zinc-200/80 p-3 flex items-center justify-center">
-                      <p className="text-sm font-medium text-[#0A0A0C] line-clamp-4 leading-snug">
-                        {post.content}
-                      </p>
-                    </div>
+                    (() => {
+                      const tTheme = getThoughtTheme(post.thoughtBg);
+                      return (
+                        <div
+                          className={`w-full h-full ${tTheme.cardClass} ${tTheme.textClass} p-3 flex items-center justify-center`}
+                        >
+                          <p className="text-sm font-medium line-clamp-4 leading-snug">
+                            {post.content}
+                          </p>
+                        </div>
+                      );
+                    })()
                   )}
 
                   <div className="absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-black/75 to-transparent pointer-events-none" />
@@ -798,7 +924,7 @@ export function ProfileView({
                         maxLength={50}
                         value={favoriteGame}
                         onChange={(e) => setFavoriteGame(e.target.value)}
-                        placeholder="e.g. Free Fire, PUBG Mobile..."
+                        placeholder="e.g. Free Fire, DLS 27, PUBG Mobile..."
                         className="w-full min-h-[46px] rounded-2xl bg-zinc-50 border border-black/10 px-3.5 text-base focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
                       />
                     </div>
@@ -924,6 +1050,64 @@ export function ProfileView({
                   </div>
                 </div>
 
+                {/* Direct Message Privacy */}
+                <div className="pt-5 border-t border-black/10 space-y-3">
+                  <div>
+                    <h3 className="font-display text-lg font-bold text-[#0A0A0C]">
+                      Direct Message Privacy
+                    </h3>
+                    <p className="text-xs text-zinc-500 mt-0.5">
+                      Control who can start a new private message with you.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDmPrivacy('everyone')}
+                      className={`p-3.5 rounded-2xl border text-left transition-colors ${
+                        dmPrivacy === 'everyone'
+                          ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                          : 'bg-zinc-50 text-[#0A0A0C] border-black/10 hover:border-black/25'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 font-bold text-sm">
+                        <Users className="w-4 h-4" />
+                        <span>Everyone</span>
+                      </div>
+                      <p
+                        className={`text-xs mt-1 ${
+                          dmPrivacy === 'everyone' ? 'text-white/75' : 'text-zinc-500'
+                        }`}
+                      >
+                        Any Kodax gamer can DM you
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setDmPrivacy('mutuals')}
+                      className={`p-3.5 rounded-2xl border text-left transition-colors ${
+                        dmPrivacy === 'mutuals'
+                          ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                          : 'bg-zinc-50 text-[#0A0A0C] border-black/10 hover:border-black/25'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 font-bold text-sm">
+                        <Lock className="w-4 h-4" />
+                        <span>Mutuals Only</span>
+                      </div>
+                      <p
+                        className={`text-xs mt-1 ${
+                          dmPrivacy === 'mutuals' ? 'text-white/75' : 'text-zinc-500'
+                        }`}
+                      >
+                        Only gamers who follow each other
+                      </p>
+                    </button>
+                  </div>
+                </div>
+
                 {/* Account Actions: Save & Logout */}
                 <div className="pt-5 border-t border-black/10 space-y-3">
                   <button
@@ -1016,6 +1200,163 @@ export function ProfileView({
                 <div className="text-sm text-zinc-500 font-mono-nums pt-1">
                   {selectedPost.likeCount} likes · {selectedPost.commentCount} comments
                 </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Followers / Following Modal */}
+      <AnimatePresence>
+        {followListTab && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setFollowListTab(null)}
+            className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <motion.div
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-md max-h-[82dvh] flex flex-col bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl"
+            >
+              <div className="px-4 py-3 border-b border-black/10 flex items-center justify-between gap-2 shrink-0">
+                <div className="grid grid-cols-2 gap-1 p-1 bg-zinc-100 rounded-xl flex-1">
+                  <button
+                    type="button"
+                    onClick={() => setFollowListTab('followers')}
+                    className={`min-h-[38px] rounded-lg text-xs font-bold transition-colors ${
+                      followListTab === 'followers'
+                        ? 'bg-[#0A0A0C] text-white'
+                        : 'text-zinc-600 hover:text-[#0A0A0C]'
+                    }`}
+                  >
+                    Followers ({followers.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFollowListTab('following')}
+                    className={`min-h-[38px] rounded-lg text-xs font-bold transition-colors ${
+                      followListTab === 'following'
+                        ? 'bg-[#0A0A0C] text-white'
+                        : 'text-zinc-600 hover:text-[#0A0A0C]'
+                    }`}
+                  >
+                    Following ({following.length})
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFollowListTab(null)}
+                  aria-label="Close list"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full hover:bg-black/5 text-zinc-600 shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {followNotice && (
+                <div className="mx-4 mt-3 px-3.5 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-900">
+                  {followNotice}
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto divide-y divide-black/5 px-4 py-2 no-scrollbar">
+                {(followListTab === 'followers' ? followers : following).length === 0 ? (
+                  <div className="py-12 text-center space-y-1.5">
+                    <Users className="w-8 h-8 mx-auto text-zinc-300" />
+                    <p className="font-display text-base font-bold text-[#0A0A0C]">
+                      {followListTab === 'followers'
+                        ? 'No followers yet'
+                        : 'Not following anyone yet'}
+                    </p>
+                    <p className="text-xs text-zinc-500">
+                      {followListTab === 'followers'
+                        ? 'Share clips and join live streams so gamers discover your profile.'
+                        : 'Tap Follow on creators in Home or Live to see them in your Following feed.'}
+                    </p>
+                  </div>
+                ) : (
+                  (followListTab === 'followers' ? followers : following).map((person) => {
+                    const isFollowingPerson = followingIdSet.has(person.uid);
+                    const isFollowerPerson = followerIdSet.has(person.uid);
+                    const isMutual = isFollowingPerson && isFollowerPerson;
+
+                    return (
+                      <div
+                        key={person.uid}
+                        className="py-3 flex items-center justify-between gap-2.5"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-11 h-11 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
+                            {person.avatarUrl ? (
+                              <img
+                                src={person.avatarUrl}
+                                alt={person.displayName}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              person.displayName.slice(0, 2).toUpperCase()
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <p className="font-display text-sm font-bold text-[#0A0A0C] truncate">
+                                {person.displayName}
+                              </p>
+                              {isMutual && (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold shrink-0">
+                                  Mutual
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs text-zinc-500 truncate">@{person.handle}</p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {onStartDirectChat && (
+                            <button
+                              type="button"
+                              onClick={() => void handleMessageFromFollowList(person)}
+                              aria-label={`Message ${person.displayName}`}
+                              className="w-9 h-9 rounded-full bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C] flex items-center justify-center transition-colors"
+                            >
+                              <MessageCircle className="w-4 h-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={followBusyUid === person.uid}
+                            onClick={() => void handleToggleFollow(person)}
+                            className={`min-h-[36px] px-3.5 rounded-full text-xs font-bold flex items-center gap-1 transition-colors disabled:opacity-50 ${
+                              isFollowingPerson
+                                ? 'bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C]'
+                                : 'bg-[#0A0A0C] hover:bg-zinc-800 text-white'
+                            }`}
+                          >
+                            {isFollowingPerson ? (
+                              <>
+                                <UserCheck className="w-3.5 h-3.5" />
+                                <span>Following</span>
+                              </>
+                            ) : (
+                              <>
+                                <UserPlus className="w-3.5 h-3.5" />
+                                <span>{isFollowerPerson ? 'Follow Back' : 'Follow'}</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
               </div>
             </motion.div>
           </motion.div>

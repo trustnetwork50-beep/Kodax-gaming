@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   collection,
@@ -22,32 +22,50 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowLeft,
+  Award,
   Bell,
   CheckCheck,
+  Eye,
+  EyeOff,
   Gamepad2,
   Heart,
   LogIn,
+  LogOut,
+  Mail,
   MessageCircle,
   Radio,
-  Sparkles,
+  RefreshCw,
+  Search,
+  Shield,
   Trash2,
+  UserPlus,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
+import { AdminDashboardModal } from './components/AdminDashboardModal';
 import { ArenaView } from './components/ArenaView';
 import { CommunityView } from './components/CommunityView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingNav } from './components/FloatingNav';
+import { FullScreenSearchModal } from './components/FullScreenSearchModal';
 import { HomeFeedView } from './components/HomeFeedView';
 import { LiveView } from './components/LiveView';
 import { ProfileView } from './components/ProfileView';
-import { ensureStarterContentOnFirstSignIn, GENERATED_ASSETS } from './data/starterData';
+import { ensureStarterContentOnFirstSignIn } from './data/starterData';
 import {
   auth,
+  consumeGoogleRedirectResult,
   db,
+  ensureFreshVerifiedToken,
   handleFirestoreError,
+  isAdminEmail,
   OperationType,
+  resendVerificationEmail,
+  sendPasswordReset,
+  signInWithEmail,
   signInWithGoogle,
+  signOutUser,
+  signUpWithEmail,
 } from './firebase';
 import {
   GamerDirectoryEntry,
@@ -62,6 +80,7 @@ import { formatRelativeTime } from './utils/media';
 const ONBOARDING_GAMES = [
   'Free Fire',
   'PUBG Mobile',
+  'DLS 27',
   'eFootball',
   'FC Mobile',
   'COD Mobile',
@@ -95,16 +114,128 @@ function makeSafeHandle(user: User): string {
   return combined.slice(0, VALIDATION_LIMITS.HANDLE_MAX);
 }
 
+const PROFILE_CACHE_PREFIX = 'kodax_profile_cache_v1:';
+const LAST_UID_KEY = 'kodax_last_uid_v1';
+
+function readCachedProfile(uid?: string | null): UserProfile | null {
+  try {
+    const targetUid = uid || window.localStorage.getItem(LAST_UID_KEY);
+    if (!targetUid) return null;
+    const raw = window.localStorage.getItem(`${PROFILE_CACHE_PREFIX}${targetUid}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as UserProfile;
+    return parsed && parsed.uid === targetUid ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedProfile(prof: UserProfile) {
+  try {
+    window.localStorage.setItem(LAST_UID_KEY, prof.uid);
+    window.localStorage.setItem(`${PROFILE_CACHE_PREFIX}${prof.uid}`, JSON.stringify(prof));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearCachedProfile(uid?: string | null) {
+  try {
+    const lastUid = uid || window.localStorage.getItem(LAST_UID_KEY);
+    window.localStorage.removeItem(LAST_UID_KEY);
+    if (lastUid) {
+      window.localStorage.removeItem(`${PROFILE_CACHE_PREFIX}${lastUid}`);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatAuthError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Authentication failed.');
+  if (
+    raw.includes('auth/invalid-credential') ||
+    raw.includes('auth/wrong-password') ||
+    raw.includes('auth/user-not-found')
+  ) {
+    return 'Incorrect email or password. Please try again.';
+  }
+  if (raw.includes('auth/email-already-in-use')) {
+    return 'An account with this email already exists. Try signing in instead.';
+  }
+  if (raw.includes('auth/weak-password')) {
+    return 'Password should be at least 6 characters long.';
+  }
+  if (raw.includes('auth/invalid-email')) {
+    return 'Please enter a valid email address.';
+  }
+  if (raw.includes('auth/operation-not-allowed')) {
+    return 'Email/Password sign-in must be enabled in Firebase Authentication Console.';
+  }
+  if (raw.includes('auth/too-many-requests')) {
+    return 'Too many attempts. Please wait a moment and try again.';
+  }
+  if (
+    raw.includes('auth/popup-closed-by-user') ||
+    raw.includes('auth/cancelled-popup-request')
+  ) {
+    return 'Sign-in was cancelled.';
+  }
+  if (raw.includes('auth/popup-blocked')) {
+    return 'Sign-in popup was blocked by your browser. Please allow popups and try again.';
+  }
+  if (raw.includes('auth/unauthorized-domain')) {
+    return 'This domain is not authorized for sign-in yet in Firebase Console.';
+  }
+  if (raw.includes('auth/account-exists-with-different-credential')) {
+    return 'An account already exists with this email using another sign-in method.';
+  }
+  if (raw.includes('auth/user-disabled')) {
+    return 'This account has been disabled.';
+  }
+  if (raw.includes('auth/network-request-failed')) {
+    return 'Network error. Check your internet connection and try again.';
+  }
+  if (raw.includes('auth/requires-recent-login')) {
+    return 'Please sign out and sign back in before continuing.';
+  }
+  return raw.replace(/^Firebase:\s*/i, '').replace(/\s*\(auth\/[^)]+\)\.?/i, '');
+}
+
 function KodaxApp() {
   const [activeTab, setActiveTab] = useState<NavTab>('home');
-  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authUser, setAuthUser] = useState<User | null>(() => auth.currentUser);
+  const [emailVerified, setEmailVerified] = useState<boolean>(() =>
+    Boolean(auth.currentUser?.emailVerified)
+  );
   const [authReady, setAuthReady] = useState(false);
-  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [profile, setProfile] = useState<UserProfile | null>(() =>
+    auth.currentUser ? readCachedProfile(auth.currentUser.uid) : null
+  );
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [needsEmailVerification, setNeedsEmailVerification] = useState(false);
+  const [verificationBusy, setVerificationBusy] = useState(false);
+  const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
+
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authDisplayName, setAuthDisplayName] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+
   const [requestedStreamId, setRequestedStreamId] = useState<string | null>(null);
   const [requestedDmUser, setRequestedDmUser] = useState<GamerDirectoryEntry | null>(null);
+  const [requestedTournamentId, setRequestedTournamentId] = useState<string | null>(null);
+  const [requestedChatId, setRequestedChatId] = useState<string | null>(null);
+  const [prefillLive, setPrefillLive] = useState<{ title: string; gameTitle: string } | null>(
+    null
+  );
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [adminDashboardOpen, setAdminDashboardOpen] = useState(false);
 
   // Full-screen notifications page state
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -121,16 +252,32 @@ function KodaxApp() {
   const [obSaving, setObSaving] = useState(false);
   const [obError, setObError] = useState<string | null>(null);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setAuthUser(user);
-      setAuthReady(true);
+  const syncInFlightRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
 
-      if (!user) {
-        setProfile(null);
-        setOnboardingOpen(false);
-        return;
+  const syncSignedInUserProfile = useCallback(async (user: User) => {
+    if (!user.emailVerified) {
+      setNeedsEmailVerification(true);
+      setProfile(null);
+      setOnboardingOpen(false);
+      setProfileLoading(false);
+      return;
+    }
+
+    if (syncInFlightRef.current && syncInFlightRef.current.uid === user.uid) {
+      return syncInFlightRef.current.promise;
+    }
+
+    const runSync = async () => {
+      setNeedsEmailVerification(false);
+      setVerificationNotice(null);
+
+      const cached = readCachedProfile(user.uid);
+      if (cached) {
+        setProfile((prev) => prev || cached);
       }
+
+      setProfileLoading(true);
+      await ensureFreshVerifiedToken(user);
 
       const userRef = doc(db, 'users', user.uid);
       try {
@@ -145,14 +292,16 @@ function KodaxApp() {
             handle: String(data.handle || makeSafeHandle(user)),
             bio: data.bio ? String(data.bio) : '',
             avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
-            coverUrl: data.coverUrl ? String(data.coverUrl) : undefined,
             favoriteGame: data.favoriteGame ? String(data.favoriteGame) : '',
             region: data.region ? String(data.region) : '',
             experienceLevel: data.experienceLevel ? String(data.experienceLevel) : '',
             playStyle: data.playStyle ? String(data.playStyle) : '',
+            dmPrivacy: data.dmPrivacy === 'mutuals' ? 'mutuals' : 'everyone',
             onboardingCompleted: onboardingDone,
           };
           setProfile(loadedProfile);
+          writeCachedProfile(loadedProfile);
+
           if (!onboardingDone) {
             setObGame(loadedProfile.favoriteGame || '');
             setObExperience(loadedProfile.experienceLevel || '');
@@ -166,6 +315,7 @@ function KodaxApp() {
             uid: user.uid,
             displayName: loadedProfile.displayName,
             handle: loadedProfile.handle,
+            dmPrivacy: loadedProfile.dmPrivacy || 'everyone',
             searchable: true,
             updatedAt: serverTimestamp(),
           };
@@ -182,23 +332,22 @@ function KodaxApp() {
             () => {}
           );
         } else {
-          // Brand new user: keep bio, favoriteGame, region, experienceLevel, playStyle blank
-          // and prompt the gamer onboarding questionnaire right after sign-up.
-          const safeName = (user.displayName || 'Kodax Player').slice(
-            0,
-            VALIDATION_LIMITS.DISPLAY_NAME_MAX
-          );
+          const safeName = (
+            user.displayName ||
+            user.email?.split('@')[0] ||
+            'Kodax Player'
+          ).slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
           const safeHandle = makeSafeHandle(user);
           const initialProfile: Record<string, unknown> = {
             uid: user.uid,
             displayName: safeName,
             handle: safeHandle,
             bio: '',
-            coverUrl: GENERATED_ASSETS.profileCover,
             favoriteGame: '',
             region: '',
             experienceLevel: '',
             playStyle: '',
+            dmPrivacy: 'everyone',
             onboardingCompleted: false,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -213,6 +362,7 @@ function KodaxApp() {
             uid: user.uid,
             displayName: safeName,
             handle: safeHandle,
+            dmPrivacy: 'everyone',
             searchable: true,
             updatedAt: serverTimestamp(),
           };
@@ -221,19 +371,21 @@ function KodaxApp() {
           }
           await setDoc(doc(db, 'gamerDirectory', user.uid), dirPayload, { merge: true });
 
-          setProfile({
+          const createdProfile: UserProfile = {
             uid: user.uid,
             displayName: safeName,
             handle: safeHandle,
             bio: '',
             avatarUrl: user.photoURL || undefined,
-            coverUrl: GENERATED_ASSETS.profileCover,
             favoriteGame: '',
             region: '',
             experienceLevel: '',
             playStyle: '',
+            dmPrivacy: 'everyone',
             onboardingCompleted: false,
-          });
+          };
+          setProfile(createdProfile);
+          writeCachedProfile(createdProfile);
           setObGame('');
           setObExperience('');
           setObPlayStyle('');
@@ -244,16 +396,104 @@ function KodaxApp() {
           void ensureStarterContentOnFirstSignIn(user.uid, safeName, safeHandle);
         }
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
+        const errCode = (error as { code?: string })?.code || '';
+        const errMsg = error instanceof Error ? error.message : String(error);
+        const isTransientOffline =
+          errCode === 'unavailable' || errMsg.includes('client is offline');
+        if (isTransientOffline && cached) {
+          setProfile(cached);
+        } else {
+          handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
+        }
+      } finally {
+        setProfileLoading(false);
+        if (syncInFlightRef.current?.uid === user.uid) {
+          syncInFlightRef.current = null;
+        }
       }
-    });
+    };
 
-    return unsubscribe;
+    const promise = runSync();
+    syncInFlightRef.current = { uid: user.uid, promise };
+    return promise;
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+
+    const bootstrapAuth = async () => {
+      try {
+        await auth.authStateReady();
+        await consumeGoogleRedirectResult().catch((err) => {
+          if (active) {
+            setAuthError(formatAuthError(err));
+          }
+        });
+      } catch {
+        // ignore persistence hydration failure
+      }
+      if (!active) return;
+
+      const handleAuthChange = async (user: User | null) => {
+        if (!active) return;
+        const resolvedUser = auth.currentUser ?? user;
+        setAuthUser(resolvedUser);
+        setEmailVerified(Boolean(resolvedUser?.emailVerified));
+
+        if (!resolvedUser) {
+          clearCachedProfile();
+          setProfile(null);
+          setNeedsEmailVerification(false);
+          setOnboardingOpen(false);
+          setAdminDashboardOpen(false);
+          setGlobalSearchOpen(false);
+          setNotificationsOpen(false);
+          setNotifications([]);
+          setRequestedStreamId(null);
+          setRequestedDmUser(null);
+          setRequestedTournamentId(null);
+          setRequestedChatId(null);
+          setPrefillLive(null);
+          setProfileLoading(false);
+          setAuthReady(true);
+          return;
+        }
+
+        if (resolvedUser.emailVerified) {
+          const cached = readCachedProfile(resolvedUser.uid);
+          if (cached) {
+            setProfile(cached);
+            setAuthReady(true);
+          }
+        }
+
+        await syncSignedInUserProfile(resolvedUser);
+        if (active) {
+          setAuthReady(true);
+        }
+      };
+
+      // Resolve current persisted user immediately before subscribing so UI never flashes signed-out
+      await handleAuthChange(auth.currentUser);
+      if (!active) return;
+
+      unsubscribe = onAuthStateChanged(auth, (user) => {
+        void handleAuthChange(user);
+      });
+    };
+
+    void bootstrapAuth();
+
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [syncSignedInUserProfile]);
 
   // Subscribe to personal activity notifications
   useEffect(() => {
-    if (!authUser) {
+    if (!authUser || !emailVerified) {
       setNotifications([]);
       return;
     }
@@ -294,7 +534,7 @@ function KodaxApp() {
     );
 
     return unsubscribe;
-  }, [authUser]);
+  }, [authUser, emailVerified]);
 
   // Subscribe to active public live streams for live notifications
   useEffect(() => {
@@ -328,7 +568,7 @@ function KodaxApp() {
                   : Date.now(),
             };
           })
-          .filter((s) => s.isLive && (!authUser || s.hostId !== authUser.uid));
+          .filter((s) => s.isLive && !s.id.startsWith('starter-stream-') && (!authUser || s.hostId !== authUser.uid));
         setLiveAlerts(active);
       },
       () => {}
@@ -338,16 +578,126 @@ function KodaxApp() {
 
   const handleGoogleSignIn = async () => {
     setAuthError(null);
+    setAuthNotice(null);
     setAuthBusy(true);
     try {
       await signInWithGoogle();
       setAuthModalOpen(false);
     } catch (err) {
-      setAuthError(
-        err instanceof Error ? err.message : 'Unable to sign in with Google.'
-      );
+      setAuthError(formatAuthError(err));
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleEmailAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthNotice(null);
+
+    const email = authEmail.trim();
+    if (!email || !authPassword) {
+      setAuthError('Enter both your email and password.');
+      return;
+    }
+    if (authMode === 'signup' && authPassword.length < 6) {
+      setAuthError('Password must be at least 6 characters.');
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      if (authMode === 'signin') {
+        const cred = await signInWithEmail(email, authPassword);
+        setAuthModalOpen(false);
+        if (!cred.user.emailVerified) {
+          setNeedsEmailVerification(true);
+        } else {
+          await ensureFreshVerifiedToken(cred.user);
+        }
+      } else {
+        const res = await signUpWithEmail(email, authPassword, authDisplayName);
+        setAuthModalOpen(false);
+        setNeedsEmailVerification(true);
+        setVerificationNotice(
+          res.verificationSent
+            ? `We sent a verification link to ${email}. Click the link in your inbox, then tap "I've Verified — Continue".`
+            : `Account created! Tap "Resend Email" below if the verification link for ${email} did not arrive.`
+        );
+      }
+      setAuthPassword('');
+    } catch (err) {
+      setAuthError(formatAuthError(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    setAuthError(null);
+    setAuthNotice(null);
+    const email = authEmail.trim();
+    if (!email) {
+      setAuthError('Enter your email address above first so we can send a reset link.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      await sendPasswordReset(email);
+      setAuthNotice(`Password reset link sent to ${email}. Check your inbox or spam folder.`);
+    } catch (err) {
+      setAuthError(formatAuthError(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleCheckVerification = async () => {
+    if (!auth.currentUser) return;
+    setVerificationBusy(true);
+    setVerificationNotice(null);
+    try {
+      await auth.currentUser.reload();
+      const refreshed = auth.currentUser;
+      setAuthUser(refreshed);
+      setEmailVerified(Boolean(refreshed.emailVerified));
+      if (refreshed.emailVerified) {
+        await refreshed.getIdToken(true);
+        await syncSignedInUserProfile(refreshed);
+      } else {
+        setVerificationNotice(
+          'Your email is still unverified. Open the link we sent to your inbox, then try again.'
+        );
+      }
+    } catch (err) {
+      setVerificationNotice(formatAuthError(err));
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setVerificationBusy(true);
+    setVerificationNotice(null);
+    try {
+      await resendVerificationEmail();
+      setVerificationNotice('Verification email resent. Check your inbox or spam folder.');
+    } catch (err) {
+      setVerificationNotice(formatAuthError(err));
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
+
+  const handleSignOutUnverified = async () => {
+    setVerificationBusy(true);
+    try {
+      clearCachedProfile(authUser?.uid);
+      await signOutUser();
+      setNeedsEmailVerification(false);
+      setVerificationNotice(null);
+    } finally {
+      setVerificationBusy(false);
     }
   };
 
@@ -391,7 +741,7 @@ function KodaxApp() {
       }
       await setDoc(doc(db, 'gamerDirectory', authUser.uid), dirPayload, { merge: true });
 
-      setProfile({
+      const updatedProfile: UserProfile = {
         ...profile,
         favoriteGame: cleanGame,
         experienceLevel: cleanExp,
@@ -399,7 +749,9 @@ function KodaxApp() {
         region: cleanRegion,
         bio: cleanBio,
         onboardingCompleted: true,
-      });
+      };
+      setProfile(updatedProfile);
+      writeCachedProfile(updatedProfile);
       setOnboardingOpen(false);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `users/${authUser.uid}`);
@@ -437,6 +789,8 @@ function KodaxApp() {
       setActiveTab('live');
     } else if (notif.type === 'message') {
       setActiveTab('community');
+    } else if (notif.type === 'follow') {
+      setActiveTab('profile');
     } else {
       setActiveTab('home');
     }
@@ -456,8 +810,25 @@ function KodaxApp() {
   };
 
   const unreadCount = notifications.filter((n) => !n.read).length;
-  const totalAlertBadge = unreadCount + (liveAlerts.length > 0 && unreadCount === 0 ? 0 : 0);
+  const totalAlertBadge = unreadCount > 0 ? unreadCount : liveAlerts.length;
   const isLiveFullscreen = activeTab === 'live';
+  const verifiedUid = authUser && emailVerified ? authUser.uid : null;
+  const isAdmin = Boolean(verifiedUid && isAdminEmail(authUser?.email));
+
+  if (!authReady) {
+    return (
+      <div className="min-h-dvh kodax-canvas-bg text-[#0A0A0C] flex flex-col items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-14 h-14 rounded-2xl bg-[#0A0A0C] text-white flex items-center justify-center font-display text-2xl font-extrabold shadow-lg">
+            K
+          </div>
+          <p className="font-display text-xl font-extrabold tracking-tight text-[#0A0A0C]">
+            Kodax
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -509,8 +880,30 @@ function KodaxApp() {
               ))}
             </nav>
 
-            {/* Notifications Bell + Profile / Sign In */}
-            <div className="flex items-center gap-2 shrink-0">
+            {/* Global Search, Admin Console, Notifications Bell + Profile / Sign In */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setGlobalSearchOpen(true)}
+                aria-label="Global Search"
+                className="min-h-[42px] min-w-[42px] rounded-full hover:bg-black/5 text-[#0A0A0C] flex items-center justify-center transition-colors"
+              >
+                <Search className="w-5 h-5" />
+              </button>
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setAdminDashboardOpen(true)}
+                  aria-label="Admin Console"
+                  title="Admin Console"
+                  className="min-h-[40px] px-3 rounded-full bg-[#0A0A0C] text-white text-xs font-bold flex items-center gap-1.5 hover:bg-zinc-800 transition-colors"
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Admin</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setNotificationsOpen(true)}
@@ -533,8 +926,16 @@ function KodaxApp() {
                 )}
               </button>
 
-              {!authReady ? (
-                <div className="w-20 h-9 rounded-full animate-pulse bg-zinc-100" />
+              {!authReady || (verifiedUid && !profile && profileLoading) ? (
+                <div className="w-24 h-10 rounded-full animate-pulse bg-zinc-200/80" />
+              ) : authUser && needsEmailVerification ? (
+                <button
+                  type="button"
+                  onClick={() => void handleCheckVerification()}
+                  className="min-h-[40px] px-4 py-1.5 rounded-full text-sm font-semibold transition-colors whitespace-nowrap bg-amber-500 text-white hover:bg-amber-600"
+                >
+                  Verify Email
+                </button>
               ) : authUser && profile ? (
                 <button
                   type="button"
@@ -558,7 +959,11 @@ function KodaxApp() {
               ) : (
                 <button
                   type="button"
-                  onClick={() => setAuthModalOpen(true)}
+                  onClick={() => {
+                    setAuthError(null);
+                    setAuthNotice(null);
+                    setAuthModalOpen(true);
+                  }}
                   className="min-h-[40px] px-4 py-1.5 rounded-full text-sm font-semibold transition-colors whitespace-nowrap bg-[#0A0A0C] text-white hover:bg-zinc-800"
                 >
                   Sign In
@@ -573,50 +978,119 @@ function KodaxApp() {
       <main>
         {activeTab === 'home' && (
           <HomeFeedView
-            currentUserId={authUser?.uid || null}
+            currentUserId={verifiedUid}
             profile={profile}
-            onRequireAuth={() => setAuthModalOpen(true)}
+            onRequireAuth={() => {
+              if (authUser && !emailVerified) {
+                setNeedsEmailVerification(true);
+              } else {
+                setAuthModalOpen(true);
+              }
+            }}
             onNavigateLive={() => setActiveTab('live')}
             onStartDirectChat={(gamer) => {
               setRequestedDmUser(gamer);
               setActiveTab('community');
             }}
+            onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
           />
         )}
-        {activeTab === 'arena' && <ArenaView />}
+        {activeTab === 'arena' && (
+          <ArenaView
+            currentUserId={verifiedUid}
+            profile={profile}
+            isAdmin={isAdmin}
+            onRequireAuth={() => {
+              if (authUser && !emailVerified) {
+                setNeedsEmailVerification(true);
+              } else {
+                setAuthModalOpen(true);
+              }
+            }}
+            onStartDirectChat={(gamer) => {
+              setRequestedDmUser(gamer);
+              setActiveTab('community');
+            }}
+            onGoLiveForMatch={(title, gameTitle) => {
+              setPrefillLive({ title, gameTitle });
+              setActiveTab('live');
+            }}
+            requestedTournamentId={requestedTournamentId}
+            onClearRequestedTournamentId={() => setRequestedTournamentId(null)}
+          />
+        )}
         {activeTab === 'live' && (
           <LiveView
-            currentUserId={authUser?.uid || null}
+            currentUserId={verifiedUid}
             profile={profile}
-            onRequireAuth={() => setAuthModalOpen(true)}
+            onRequireAuth={() => {
+              if (authUser && !emailVerified) {
+                setNeedsEmailVerification(true);
+              } else {
+                setAuthModalOpen(true);
+              }
+            }}
             onExitLive={() => setActiveTab('home')}
             onStartDirectChat={(gamer) => {
               setRequestedDmUser(gamer);
               setActiveTab('community');
             }}
             requestedStreamId={requestedStreamId}
+            prefillLive={prefillLive}
+            onClearPrefillLive={() => setPrefillLive(null)}
           />
         )}
         {activeTab === 'community' && (
           <CommunityView
-            currentUserId={authUser?.uid || null}
+            currentUserId={verifiedUid}
             profile={profile}
-            onRequireAuth={() => setAuthModalOpen(true)}
+            onRequireAuth={() => {
+              if (authUser && !emailVerified) {
+                setNeedsEmailVerification(true);
+              } else {
+                setAuthModalOpen(true);
+              }
+            }}
             onWatchStream={(streamId) => {
               setRequestedStreamId(streamId);
               setActiveTab('live');
             }}
             requestedDmUser={requestedDmUser}
             onClearRequestedDmUser={() => setRequestedDmUser(null)}
+            requestedChatId={requestedChatId}
+            onClearRequestedChatId={() => setRequestedChatId(null)}
           />
         )}
         {activeTab === 'profile' && (
-          <ProfileView
-            currentUserId={authUser?.uid || null}
-            profile={profile}
-            onRequireAuth={() => setAuthModalOpen(true)}
-            onProfileUpdated={(updated) => setProfile(updated)}
-          />
+          !authReady || (verifiedUid && !profile && profileLoading) ? (
+            <div className="max-w-3xl mx-auto px-4 pt-6 pb-28">
+              <div className="bg-white/85 rounded-3xl overflow-hidden border border-black/10 p-8 space-y-4 animate-pulse">
+                <div className="w-24 h-24 rounded-full bg-zinc-200 mx-auto border-4 border-white" />
+                <div className="h-6 w-40 bg-zinc-200 rounded-full mx-auto" />
+                <div className="h-4 w-56 bg-zinc-100 rounded-full mx-auto" />
+              </div>
+            </div>
+          ) : (
+            <ProfileView
+              currentUserId={verifiedUid}
+              profile={profile}
+              onRequireAuth={() => {
+                if (authUser && !emailVerified) {
+                  setNeedsEmailVerification(true);
+                } else {
+                  setAuthModalOpen(true);
+                }
+              }}
+              onProfileUpdated={(updated) => {
+                setProfile(updated);
+                writeCachedProfile(updated);
+              }}
+              onStartDirectChat={(gamer) => {
+                setRequestedDmUser(gamer);
+                setActiveTab('community');
+              }}
+            />
+          )
         )}
       </main>
 
@@ -654,7 +1128,7 @@ function KodaxApp() {
                 </h2>
               </div>
 
-              {authUser && unreadCount > 0 && (
+              {verifiedUid && unreadCount > 0 && (
                 <button
                   type="button"
                   onClick={() => void handleMarkAllRead()}
@@ -714,14 +1188,14 @@ function KodaxApp() {
                     Activity
                   </p>
 
-                  {!authUser ? (
+                  {!verifiedUid ? (
                     <div className="rounded-3xl bg-zinc-50 border border-black/10 p-8 text-center space-y-3">
                       <Bell className="w-8 h-8 mx-auto text-zinc-400" />
                       <p className="font-display text-base font-bold text-[#0A0A0C]">
                         Sign in for personal alerts
                       </p>
                       <p className="text-sm text-zinc-500">
-                        Get notified when gamers like or reply to your posts.
+                        Get notified when gamers follow you, like, or reply to your posts.
                       </p>
                       <button
                         type="button"
@@ -741,7 +1215,7 @@ function KodaxApp() {
                         No notifications yet
                       </p>
                       <p className="text-sm text-zinc-500">
-                        Likes and comments on your posts will show up here in real time.
+                        New followers, likes, and comments will show up here in real time.
                       </p>
                     </div>
                   ) : (
@@ -772,8 +1246,10 @@ function KodaxApp() {
                               <span className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-white border border-black/10 flex items-center justify-center">
                                 {notif.type === 'like' ? (
                                   <Heart className="w-3 h-3 text-red-600" fill="currentColor" />
-                                ) : notif.type === 'comment' ? (
+                                ) : notif.type === 'comment' || notif.type === 'message' ? (
                                   <MessageCircle className="w-3 h-3 text-[#0A0A0C]" />
+                                ) : notif.type === 'follow' ? (
+                                  <UserPlus className="w-3 h-3 text-[#0A0A0C]" />
                                 ) : (
                                   <Radio className="w-3 h-3 text-red-600" />
                                 )}
@@ -788,9 +1264,11 @@ function KodaxApp() {
                                     ? 'liked your post'
                                     : notif.type === 'comment'
                                       ? 'commented on your post'
-                                      : notif.type === 'live'
-                                        ? 'went live'
-                                        : 'sent you a message'}
+                                      : notif.type === 'follow'
+                                        ? 'started following you'
+                                        : notif.type === 'live'
+                                          ? 'went live'
+                                          : 'sent you a message'}
                                 </span>
                               </p>
                               {notif.snippet && (
@@ -859,7 +1337,7 @@ function KodaxApp() {
               <div className="max-w-xl mx-auto space-y-6 pb-10">
                 <div className="space-y-1.5">
                   <div className="inline-flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-500">
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Award className="w-3.5 h-3.5" />
                     <span>Welcome, {profile.displayName}</span>
                   </div>
                   <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-[#0A0A0C]">
@@ -1007,7 +1485,75 @@ function KodaxApp() {
         )}
       </AnimatePresence>
 
-      {/* Google Sign-In Modal */}
+      {/* Email Verification Gate Modal */}
+      <AnimatePresence>
+        {authUser && needsEmailVerification && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <motion.div
+              initial={{ y: 36, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 36, opacity: 0 }}
+              className="w-full sm:max-w-md bg-white border border-black/10 rounded-t-3xl sm:rounded-3xl p-6 space-y-4 shadow-2xl"
+            >
+              <div className="w-12 h-12 rounded-2xl bg-[#0A0A0C] text-white flex items-center justify-center">
+                <Mail className="w-6 h-6" />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="font-display text-xl font-bold text-[#0A0A0C]">
+                  Verify your email
+                </h2>
+                <p className="text-sm text-zinc-600 leading-relaxed">
+                  We sent a verification link to <span className="font-semibold text-[#0A0A0C]">{authUser.email}</span>. Open your email and tap the verification link before continuing.
+                </p>
+              </div>
+
+              {verificationNotice && (
+                <p className="text-xs font-medium text-zinc-700 bg-zinc-100 border border-black/10 rounded-xl px-3.5 py-2.5">
+                  {verificationNotice}
+                </p>
+              )}
+
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={verificationBusy}
+                  onClick={() => void handleCheckVerification()}
+                  className="w-full min-h-[48px] rounded-full bg-[#0A0A0C] text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-4 h-4 ${verificationBusy ? 'animate-spin' : ''}`} />
+                  <span>{verificationBusy ? 'Checking...' : "I've Verified — Continue"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={verificationBusy}
+                  onClick={() => void handleResendVerification()}
+                  className="w-full min-h-[44px] rounded-full bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C] text-sm font-semibold disabled:opacity-50"
+                >
+                  Resend Verification Email
+                </button>
+
+                <button
+                  type="button"
+                  disabled={verificationBusy}
+                  onClick={() => void handleSignOutUnverified()}
+                  className="w-full min-h-[42px] rounded-full text-zinc-500 hover:text-[#0A0A0C] text-xs font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Use a different account</span>
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Sign-In & Create Account Modal (Email/Password + Google) */}
       <AnimatePresence>
         {authModalOpen && (
           <motion.div
@@ -1020,11 +1566,11 @@ function KodaxApp() {
               initial={{ y: 40, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
               exit={{ y: 40, opacity: 0 }}
-              className="w-full sm:max-w-sm bg-white/95 backdrop-blur-2xl border border-black/10 rounded-t-3xl sm:rounded-3xl p-6 space-y-5 shadow-2xl"
+              className="w-full sm:max-w-md bg-white/95 backdrop-blur-2xl border border-black/10 rounded-t-3xl sm:rounded-3xl p-6 space-y-4 shadow-2xl max-h-[92dvh] overflow-y-auto"
             >
               <div className="flex items-center justify-between">
                 <h2 className="font-display text-xl font-bold text-[#0A0A0C]">
-                  Join Kodax
+                  {authMode === 'signin' ? 'Sign in to Kodax' : 'Create Kodax Account'}
                 </h2>
                 <button
                   type="button"
@@ -1036,27 +1582,207 @@ function KodaxApp() {
                 </button>
               </div>
 
-              <p className="text-sm text-zinc-600 leading-relaxed">
-                Sign in with your Google account to post clips and thoughts, comment on live streams, chat with squads, and customize your gamer profile.
-              </p>
+              {/* Mode Switcher */}
+              <div className="grid grid-cols-2 p-1 rounded-full bg-zinc-100">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signin');
+                    setAuthError(null);
+                    setAuthNotice(null);
+                  }}
+                  className={`min-h-[40px] rounded-full text-sm font-semibold transition-colors ${
+                    authMode === 'signin'
+                      ? 'bg-[#0A0A0C] text-white'
+                      : 'text-zinc-600 hover:text-[#0A0A0C]'
+                  }`}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setAuthError(null);
+                    setAuthNotice(null);
+                  }}
+                  className={`min-h-[40px] rounded-full text-sm font-semibold transition-colors ${
+                    authMode === 'signup'
+                      ? 'bg-[#0A0A0C] text-white'
+                      : 'text-zinc-600 hover:text-[#0A0A0C]'
+                  }`}
+                >
+                  Create Account
+                </button>
+              </div>
 
-              {authError && (
-                <p className="text-xs text-red-600 font-medium">{authError}</p>
-              )}
+              <form onSubmit={(e) => void handleEmailAuthSubmit(e)} className="space-y-3">
+                {authMode === 'signup' && (
+                  <div>
+                    <label className="block text-xs font-bold text-zinc-600 mb-1">
+                      Gamer Name
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={VALIDATION_LIMITS.DISPLAY_NAME_MAX}
+                      value={authDisplayName}
+                      onChange={(e) => setAuthDisplayName(e.target.value)}
+                      placeholder="e.g. Ace Striker"
+                      className="w-full min-h-[46px] rounded-2xl bg-zinc-50 border border-black/10 px-4 text-sm text-[#0A0A0C] placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold text-zinc-600 mb-1">
+                    Email
+                  </label>
+                  <input
+                    type="email"
+                    autoComplete="email"
+                    required
+                    value={authEmail}
+                    onChange={(e) => setAuthEmail(e.target.value)}
+                    placeholder="player@example.com"
+                    className="w-full min-h-[46px] rounded-2xl bg-zinc-50 border border-black/10 px-4 text-sm text-[#0A0A0C] placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-xs font-bold text-zinc-600">
+                      Password
+                    </label>
+                    {authMode === 'signin' && (
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => void handleForgotPassword()}
+                        className="text-xs font-semibold text-zinc-500 hover:text-[#0A0A0C]"
+                      >
+                        Forgot password?
+                      </button>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete={authMode === 'signin' ? 'current-password' : 'new-password'}
+                      required
+                      minLength={6}
+                      value={authPassword}
+                      onChange={(e) => setAuthPassword(e.target.value)}
+                      placeholder={authMode === 'signup' ? 'At least 6 characters' : 'Enter password'}
+                      className="w-full min-h-[46px] rounded-2xl bg-zinc-50 border border-black/10 pl-4 pr-12 text-sm text-[#0A0A0C] placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full flex items-center justify-center text-zinc-500 hover:text-[#0A0A0C]"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {authError && (
+                  <p className="text-xs text-red-600 font-medium bg-red-50 border border-red-200 rounded-xl px-3.5 py-2">
+                    {authError}
+                  </p>
+                )}
+
+                {authNotice && (
+                  <p className="text-xs text-emerald-700 font-medium bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2">
+                    {authNotice}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authBusy}
+                  className="w-full min-h-[48px] rounded-full bg-[#0A0A0C] text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-zinc-800 disabled:opacity-50 transition-colors"
+                >
+                  <Mail className="w-4 h-4" />
+                  <span>
+                    {authBusy
+                      ? 'Please wait...'
+                      : authMode === 'signin'
+                        ? 'Sign In with Email'
+                        : 'Create Account'}
+                  </span>
+                </button>
+              </form>
+
+              <div className="flex items-center gap-3">
+                <div className="h-px flex-1 bg-black/10" />
+                <span className="text-xs font-medium text-zinc-400">or</span>
+                <div className="h-px flex-1 bg-black/10" />
+              </div>
 
               <button
                 type="button"
                 disabled={authBusy}
                 onClick={handleGoogleSignIn}
-                className="w-full min-h-[48px] rounded-full bg-[#0A0A0C] text-white text-sm font-semibold flex items-center justify-center gap-2 hover:bg-zinc-800 disabled:opacity-50 transition-colors"
+                className="w-full min-h-[48px] rounded-full bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C] text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50 transition-colors"
               >
                 <LogIn className="w-4 h-4" />
-                <span>{authBusy ? 'Signing in...' : 'Continue with Google'}</span>
+                <span>Continue with Google</span>
               </button>
             </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
+      {/* Full-Screen Global Search */}
+      <FullScreenSearchModal
+        open={globalSearchOpen}
+        currentUserId={verifiedUid}
+        profile={profile}
+        onClose={() => setGlobalSearchOpen(false)}
+        onRequireAuth={() => {
+          if (authUser && !emailVerified) {
+            setNeedsEmailVerification(true);
+          } else {
+            setAuthModalOpen(true);
+          }
+        }}
+        onStartDirectChat={(gamer) => {
+          setRequestedDmUser(gamer);
+          setActiveTab('community');
+        }}
+        onOpenTournament={(tid) => {
+          setRequestedTournamentId(tid);
+          setActiveTab('arena');
+        }}
+        onWatchStream={(sid) => {
+          setRequestedStreamId(sid);
+          setActiveTab('live');
+        }}
+        onOpenGroup={(cid) => {
+          setRequestedChatId(cid);
+          setActiveTab('community');
+        }}
+        onOpenHomeFeed={() => setActiveTab('home')}
+      />
+
+      {/* Verified Admin Full Oversight Console */}
+      <AdminDashboardModal
+        open={adminDashboardOpen}
+        isAdmin={isAdmin}
+        onClose={() => setAdminDashboardOpen(false)}
+        onOpenTournament={(tid) => {
+          setRequestedTournamentId(tid);
+          setActiveTab('arena');
+        }}
+        onWatchStream={(sid) => {
+          setRequestedStreamId(sid);
+          setActiveTab('live');
+        }}
+        onStartDirectChat={(gamer) => {
+          setRequestedDmUser(gamer);
+          setActiveTab('community');
+        }}
+      />
     </div>
   );
 }

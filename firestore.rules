@@ -17,6 +17,12 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isAdmin() {
+      return isVerifiedUser() &&
+        request.auth.token.email is string &&
+        request.auth.token.email in ['mvillen647@gmail.com', 'bingo.store.2009@gmail.com'];
+    }
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
@@ -55,7 +61,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'displayName', 'handle', 'bio', 'avatarUrl',
           'coverUrl', 'favoriteGame', 'region', 'experienceLevel',
-          'playStyle', 'onboardingCompleted', 'createdAt', 'updatedAt'
+          'playStyle', 'dmPrivacy', 'onboardingCompleted', 'createdAt', 'updatedAt'
         ]) &&
         data.uid is string && data.uid == userId &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
@@ -68,6 +74,7 @@ service cloud.firestore {
         isOptionalString(data, 'region', 40) &&
         isOptionalString(data, 'experienceLevel', 40) &&
         isOptionalString(data, 'playStyle', 60) &&
+        (!('dmPrivacy' in data) || (data.dmPrivacy is string && data.dmPrivacy in ['everyone', 'mutuals'])) &&
         (!('onboardingCompleted' in data) || data.onboardingCompleted is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -75,12 +82,13 @@ service cloud.firestore {
 
     function isValidGamerDirectoryEntry(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'handle', 'searchable', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'displayName', 'handle', 'avatarUrl', 'favoriteGame', 'searchable', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'handle', 'avatarUrl', 'favoriteGame', 'dmPrivacy', 'searchable', 'updatedAt']) &&
         data.uid is string && data.uid == userId &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
         data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40 &&
         isOptionalString(data, 'avatarUrl', 200000) &&
         isOptionalString(data, 'favoriteGame', 50) &&
+        (!('dmPrivacy' in data) || (data.dmPrivacy is string && data.dmPrivacy in ['everyone', 'mutuals'])) &&
         data.searchable is bool && data.searchable == true &&
         data.updatedAt is timestamp;
     }
@@ -129,10 +137,32 @@ service cloud.firestore {
         data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 60 &&
         data.actorHandle is string && data.actorHandle.size() >= 2 && data.actorHandle.size() <= 40 &&
         isOptionalString(data, 'actorAvatar', 200000) &&
-        data.type is string && data.type in ['like', 'comment', 'live', 'message'] &&
+        data.type is string && data.type in ['like', 'comment', 'live', 'message', 'follow'] &&
         isOptionalString(data, 'postId', 128) &&
         isOptionalString(data, 'snippet', 200) &&
         data.read is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserFollower(data, userId, followerId) {
+      return data.keys().hasAll(['userId', 'followerId', 'displayName', 'handle', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'followerId', 'displayName', 'handle', 'avatarUrl', 'createdAt']) &&
+        data.userId is string && data.userId == userId &&
+        data.followerId is string && data.followerId == followerId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40 &&
+        isOptionalString(data, 'avatarUrl', 200000) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserFollowing(data, userId, targetUserId) {
+      return data.keys().hasAll(['userId', 'targetUserId', 'displayName', 'handle', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'targetUserId', 'displayName', 'handle', 'avatarUrl', 'createdAt']) &&
+        data.userId is string && data.userId == userId &&
+        data.targetUserId is string && data.targetUserId == targetUserId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40 &&
+        isOptionalString(data, 'avatarUrl', 200000) &&
         data.createdAt is timestamp;
     }
 
@@ -143,7 +173,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'authorId', 'authorName', 'authorHandle', 'authorAvatar', 'type',
-          'content', 'mediaUrl', 'mediaChunkCount', 'mediaMimeType', 'gameTag', 'visibility', 'likeCount', 'commentCount', 'createdAt', 'updatedAt'
+          'content', 'thoughtBg', 'mediaUrl', 'mediaChunkCount', 'mediaMimeType', 'gameTag', 'visibility', 'likeCount', 'commentCount', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.authorId) &&
         data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
@@ -151,6 +181,7 @@ service cloud.firestore {
         isOptionalString(data, 'authorAvatar', 200000) &&
         data.type is string && data.type in ['thought', 'image', 'video'] &&
         data.content is string && data.content.size() >= 1 && data.content.size() <= 1000 &&
+        isOptionalString(data, 'thoughtBg', 40) &&
         isOptionalString(data, 'mediaUrl', 900000) &&
         (!('mediaChunkCount' in data) || (data.mediaChunkCount is number && data.mediaChunkCount >= 0 && data.mediaChunkCount <= 40)) &&
         isOptionalString(data, 'mediaMimeType', 80) &&
@@ -182,13 +213,19 @@ service cloud.firestore {
 
     function isValidPostComment(data, postId) {
       return data.keys().hasAll(['postId', 'authorId', 'authorName', 'authorHandle', 'text', 'createdAt']) &&
-        data.keys().hasOnly(['postId', 'authorId', 'authorName', 'authorHandle', 'authorAvatar', 'text', 'createdAt']) &&
+        data.keys().hasOnly([
+          'postId', 'authorId', 'authorName', 'authorHandle', 'authorAvatar',
+          'text', 'parentCommentId', 'replyToAuthorHandle', 'replyToSnippet', 'createdAt'
+        ]) &&
         data.postId is string && data.postId == postId &&
         isValidId(data.authorId) &&
         data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
         data.authorHandle is string && data.authorHandle.size() >= 2 && data.authorHandle.size() <= 40 &&
         isOptionalString(data, 'authorAvatar', 200000) &&
         data.text is string && data.text.size() >= 1 && data.text.size() <= 500 &&
+        (!('parentCommentId' in data) || isValidId(data.parentCommentId)) &&
+        isOptionalString(data, 'replyToAuthorHandle', 40) &&
+        isOptionalString(data, 'replyToSnippet', 160) &&
         data.createdAt is timestamp;
     }
 
@@ -238,13 +275,22 @@ service cloud.firestore {
           'lastMessageText', 'lastMessageSenderName', 'lastMessageAt', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'type', 'name', 'avatarUrl', 'isPublicGroup', 'createdBy', 'participantIds', 'adminIds',
+          'type', 'name', 'description', 'avatarUrl', 'isPublicGroup',
+          'onlyAdminsCanSend', 'onlyAdminsCanEditInfo', 'approveNewMembers',
+          'inviteLinkEnabled', 'inviteCode',
+          'createdBy', 'participantIds', 'adminIds',
           'lastMessageText', 'lastMessageSenderName', 'lastMessageAt', 'createdAt', 'updatedAt'
         ]) &&
         data.type is string && data.type in ['direct', 'group'] &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        isOptionalString(data, 'description', 300) &&
         isOptionalString(data, 'avatarUrl', 200000) &&
         data.isPublicGroup is bool &&
+        (!('onlyAdminsCanSend' in data) || data.onlyAdminsCanSend is bool) &&
+        (!('onlyAdminsCanEditInfo' in data) || data.onlyAdminsCanEditInfo is bool) &&
+        (!('approveNewMembers' in data) || data.approveNewMembers is bool) &&
+        (!('inviteLinkEnabled' in data) || data.inviteLinkEnabled is bool) &&
+        isOptionalString(data, 'inviteCode', 24) &&
         isValidId(data.createdBy) &&
         data.participantIds is list && data.participantIds.size() >= 1 && data.participantIds.size() <= 50 &&
         data.participantIds[0] is string &&
@@ -280,28 +326,118 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'chatId', 'senderId', 'senderName', 'senderHandle', 'senderAvatar',
-          'type', 'text', 'mediaUrl', 'replyToId', 'replyToSender', 'replyToSnippet', 'createdAt'
+          'type', 'text', 'mediaUrl', 'replyToId', 'replyToSender', 'replyToSnippet', 'createdAt', 'editedAt'
         ]) &&
         data.chatId is string && data.chatId == chatId &&
         isValidId(data.senderId) &&
         data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
         isOptionalString(data, 'senderHandle', 40) &&
         isOptionalString(data, 'senderAvatar', 200000) &&
-        data.type is string && data.type in ['text', 'image', 'video'] &&
+        data.type is string && data.type in ['text', 'image', 'video', 'audio'] &&
         data.text is string && data.text.size() <= 1000 &&
         isOptionalString(data, 'mediaUrl', 200000) &&
         (data.text.size() >= 1 || ('mediaUrl' in data && data.mediaUrl.size() >= 1)) &&
         isOptionalString(data, 'replyToId', 128) &&
         isOptionalString(data, 'replyToSender', 60) &&
         isOptionalString(data, 'replyToSnippet', 160) &&
-        data.createdAt is timestamp;
+        data.createdAt is timestamp &&
+        (!('editedAt' in data) || data.editedAt is timestamp);
+    }
+
+    function isValidTournament(data) {
+      return data.keys().hasAll([
+          'title', 'gameTitle', 'format', 'maxParticipants', 'participantIds', 'participantCount',
+          'organizerId', 'organizerName', 'organizerHandle', 'scheduledAtText',
+          'status', 'visibility', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'title', 'gameTitle', 'format', 'maxParticipants', 'participantIds', 'participantCount',
+          'organizerId', 'organizerName', 'organizerHandle', 'organizerAvatar',
+          'prizeText', 'rulesText', 'scheduledAtText', 'status', 'visibility',
+          'championId', 'championName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.title is string && data.title.size() >= 3 && data.title.size() <= 80 &&
+        data.gameTitle is string && data.gameTitle.size() >= 1 && data.gameTitle.size() <= 60 &&
+        data.format is string && data.format in ['1v1', 'squad'] &&
+        data.maxParticipants is number && data.maxParticipants in [2, 4, 8, 16, 32] &&
+        data.participantIds is list && data.participantIds.size() <= 32 &&
+        data.participantCount is number && data.participantCount >= 0 && data.participantCount <= data.maxParticipants &&
+        data.participantIds.size() == data.participantCount &&
+        isValidId(data.organizerId) &&
+        data.organizerName is string && data.organizerName.size() >= 1 && data.organizerName.size() <= 60 &&
+        data.organizerHandle is string && data.organizerHandle.size() >= 2 && data.organizerHandle.size() <= 40 &&
+        isOptionalString(data, 'organizerAvatar', 200000) &&
+        isOptionalString(data, 'prizeText', 100) &&
+        isOptionalString(data, 'rulesText', 500) &&
+        data.scheduledAtText is string && data.scheduledAtText.size() >= 1 && data.scheduledAtText.size() <= 80 &&
+        data.status is string && data.status in ['open', 'active', 'completed'] &&
+        data.visibility is string && data.visibility == 'public' &&
+        isOptionalString(data, 'championId', 128) &&
+        isOptionalString(data, 'championName', 60) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTournamentParticipant(data, tournamentId, userId) {
+      return data.keys().hasAll([
+          'userId', 'tournamentId', 'displayName', 'handle', 'seed', 'joinedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId', 'tournamentId', 'displayName', 'handle', 'avatarUrl', 'teamName', 'seed', 'joinedAt'
+        ]) &&
+        data.userId is string && data.userId == userId &&
+        data.tournamentId is string && data.tournamentId == tournamentId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.handle is string && data.handle.size() >= 2 && data.handle.size() <= 40 &&
+        isOptionalString(data, 'avatarUrl', 200000) &&
+        isOptionalString(data, 'teamName', 40) &&
+        data.seed is number && data.seed >= 1 && data.seed <= 32 &&
+        data.joinedAt is timestamp;
+    }
+
+    function isValidTournamentMatch(data, tournamentId) {
+      return data.keys().hasAll([
+          'tournamentId', 'round', 'roundLabel', 'matchIndex', 'status', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'tournamentId', 'round', 'roundLabel', 'matchIndex',
+          'playerAId', 'playerAName', 'playerBId', 'playerBName',
+          'scoreA', 'scoreB', 'winnerId', 'winnerName', 'roomCode', 'liveStreamId',
+          'proofUrl', 'proofSubmittedBy', 'proofSubmittedByName', 'proofNote', 'proofSubmittedAt',
+          'approvedByEmail', 'approvedAt', 'status',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.tournamentId is string && data.tournamentId == tournamentId &&
+        data.round is number && data.round >= 1 && data.round <= 5 &&
+        data.roundLabel is string && data.roundLabel.size() >= 1 && data.roundLabel.size() <= 40 &&
+        data.matchIndex is number && data.matchIndex >= 0 && data.matchIndex < 32 &&
+        isOptionalString(data, 'playerAId', 128) &&
+        isOptionalString(data, 'playerAName', 60) &&
+        isOptionalString(data, 'playerBId', 128) &&
+        isOptionalString(data, 'playerBName', 60) &&
+        (!('scoreA' in data) || (data.scoreA is number && data.scoreA >= 0 && data.scoreA <= 999)) &&
+        (!('scoreB' in data) || (data.scoreB is number && data.scoreB >= 0 && data.scoreB <= 999)) &&
+        isOptionalString(data, 'winnerId', 128) &&
+        isOptionalString(data, 'winnerName', 60) &&
+        isOptionalString(data, 'roomCode', 60) &&
+        isOptionalString(data, 'liveStreamId', 128) &&
+        isOptionalString(data, 'proofUrl', 200000) &&
+        isOptionalString(data, 'proofSubmittedBy', 128) &&
+        isOptionalString(data, 'proofSubmittedByName', 60) &&
+        isOptionalString(data, 'proofNote', 300) &&
+        (!('proofSubmittedAt' in data) || data.proofSubmittedAt is timestamp) &&
+        isOptionalString(data, 'approvedByEmail', 120) &&
+        (!('approvedAt' in data) || data.approvedAt is timestamp) &&
+        data.status is string && data.status in ['pending', 'live', 'completed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
     }
 
     // --- Collection Rules ---
 
     match /users/{userId} {
       allow get: if isValidId(userId);
-      allow list: if false;
+      allow list: if isAdmin();
       allow create: if isVerifiedUser() &&
         isOwner(userId) &&
         isValidId(userId) &&
@@ -317,13 +453,13 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'displayName', 'handle', 'bio', 'avatarUrl', 'coverUrl', 'favoriteGame',
-          'region', 'experienceLevel', 'playStyle', 'onboardingCompleted', 'updatedAt'
+          'region', 'experienceLevel', 'playStyle', 'dmPrivacy', 'onboardingCompleted', 'updatedAt'
         ]);
       allow delete: if false;
 
       match /private/{settingId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(settingId);
-        allow list: if isOwner(userId) && isValidId(userId);
+        allow get: if (isOwner(userId) || isAdmin()) && isValidId(userId) && isValidId(settingId);
+        allow list: if (isOwner(userId) || isAdmin()) && isValidId(userId);
         allow create: if isVerifiedUser() &&
           isOwner(userId) &&
           isValidId(userId) &&
@@ -401,11 +537,49 @@ service cloud.firestore {
           isValidId(userId) &&
           isValidId(notificationId);
       }
+
+      match /followers/{followerId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(followerId);
+        allow list: if isSignedIn() && (isOwner(userId) || existing().userId == userId);
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(followerId) &&
+          followerId == request.auth.uid &&
+          userId != request.auth.uid &&
+          isValidUserFollower(incoming(), userId, followerId) &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/following/$(userId));
+        allow update: if false;
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(followerId) &&
+          followerId == request.auth.uid &&
+          !existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/following/$(userId));
+      }
+
+      match /following/{targetUserId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(targetUserId);
+        allow list: if isSignedIn() && (isOwner(userId) || existing().userId == userId);
+        allow create: if isVerifiedUser() &&
+          isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(targetUserId) &&
+          targetUserId != request.auth.uid &&
+          isValidUserFollowing(incoming(), userId, targetUserId) &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/users/$(targetUserId)/followers/$(userId));
+        allow update: if false;
+        allow delete: if isVerifiedUser() &&
+          isOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(targetUserId) &&
+          !existsAfter(/databases/$(database)/documents/users/$(targetUserId)/followers/$(userId));
+      }
     }
 
     match /gamerDirectory/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
-      allow list: if isSignedIn() && existing().searchable == true;
+      allow list: if isAdmin() || (isSignedIn() && existing().searchable == true);
       allow create: if isVerifiedUser() &&
         isOwner(userId) &&
         isValidId(userId) &&
@@ -418,14 +592,14 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'displayName', 'handle', 'avatarUrl', 'favoriteGame', 'searchable', 'updatedAt'
+          'displayName', 'handle', 'avatarUrl', 'favoriteGame', 'dmPrivacy', 'searchable', 'updatedAt'
         ]);
       allow delete: if false;
     }
 
     match /posts/{postId} {
-      allow get: if isValidId(postId) && (resource == null || existing().visibility == 'public' || (isSignedIn() && existing().authorId == request.auth.uid));
-      allow list: if existing().visibility == 'public';
+      allow get: if isValidId(postId) && (resource == null || existing().visibility == 'public' || (isSignedIn() && existing().authorId == request.auth.uid) || isAdmin());
+      allow list: if isAdmin() || existing().visibility == 'public';
       allow create: if isVerifiedUser() &&
         isValidId(postId) &&
         isValidPost(incoming()) &&
@@ -443,7 +617,7 @@ service cloud.firestore {
         (
           (
             existing().authorId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'gameTag', 'mediaUrl', 'type', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly(['content', 'thoughtBg', 'gameTag', 'mediaUrl', 'type', 'updatedAt'])
           ) ||
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['likeCount', 'updatedAt']) &&
@@ -462,7 +636,7 @@ service cloud.firestore {
             incoming().commentCount == existing().commentCount + 1
           )
         );
-      allow delete: if isVerifiedUser() && isValidId(postId) && existing().authorId == request.auth.uid;
+      allow delete: if isVerifiedUser() && isValidId(postId) && (existing().authorId == request.auth.uid || isAdmin());
 
       match /likes/{userId} {
         allow get: if isOwner(userId) && isValidId(postId) && isValidId(userId);
@@ -518,13 +692,13 @@ service cloud.firestore {
             get(/databases/$(database)/documents/posts/$(postId)).data.commentCount + 1;
         allow update: if false;
         allow delete: if isVerifiedUser() && isValidId(postId) && isValidId(commentId) &&
-          existing().authorId == request.auth.uid;
+          (existing().authorId == request.auth.uid || isAdmin());
       }
     }
 
     match /streams/{streamId} {
-      allow get: if isValidId(streamId) && (resource == null || existing().visibility == 'public' || (isSignedIn() && existing().hostId == request.auth.uid));
-      allow list: if existing().visibility == 'public' || (isSignedIn() && existing().hostId == request.auth.uid);
+      allow get: if isValidId(streamId) && (resource == null || existing().visibility == 'public' || (isSignedIn() && existing().hostId == request.auth.uid) || isAdmin());
+      allow list: if isAdmin() || existing().visibility == 'public' || (isSignedIn() && existing().hostId == request.auth.uid);
       allow create: if isVerifiedUser() &&
         isValidId(streamId) &&
         isValidLiveStream(incoming()) &&
@@ -545,11 +719,15 @@ service cloud.firestore {
             ])
           ) ||
           (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['isLive', 'updatedAt'])
+          ) ||
+          (
             incoming().diff(existing()).affectedKeys().hasOnly(['viewerCount', 'updatedAt']) &&
             (incoming().viewerCount == existing().viewerCount + 1 || incoming().viewerCount == existing().viewerCount - 1)
           )
         );
-      allow delete: if isVerifiedUser() && isValidId(streamId) && existing().hostId == request.auth.uid;
+      allow delete: if isVerifiedUser() && isValidId(streamId) && (existing().hostId == request.auth.uid || isAdmin());
 
       match /comments/{commentId} {
         allow get: if isValidId(streamId) && isValidId(commentId) &&
@@ -579,10 +757,10 @@ service cloud.firestore {
 
     // WhatsApp-style Chats (Direct 1-on-1 & Group Chats)
     match /chats/{chatId} {
-      allow get: if isSignedIn() && isValidId(chatId) &&
-        (resource == null || request.auth.uid in existing().participantIds || existing().isPublicGroup == true);
-      allow list: if isSignedIn() &&
-        (request.auth.uid in existing().participantIds || existing().isPublicGroup == true);
+      allow get: if isAdmin() || (isSignedIn() && isValidId(chatId) &&
+        (resource == null || request.auth.uid in existing().participantIds || existing().isPublicGroup == true || (existing().type == 'group' && existing().inviteLinkEnabled == true)));
+      allow list: if isAdmin() || (isSignedIn() &&
+        (request.auth.uid in existing().participantIds || existing().isPublicGroup == true || (existing().type == 'group' && existing().inviteLinkEnabled == true)));
       allow create: if isVerifiedUser() &&
         isValidId(chatId) &&
         isValidChatThread(incoming()) &&
@@ -600,18 +778,19 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
-          // Action 1: Participant sends a message and updates last message summary
+          // Action 1: Participant sends a message and updates last message summary (enforces onlyAdminsCanSend)
           (
             request.auth.uid in existing().participantIds &&
+            (!('onlyAdminsCanSend' in existing()) || existing().onlyAdminsCanSend == false || request.auth.uid in existing().adminIds) &&
             incoming().lastMessageAt == request.time &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'lastMessageText', 'lastMessageSenderName', 'lastMessageAt', 'updatedAt'
             ])
           ) ||
-          // Action 2: Authenticated user joins a public group chat
+          // Action 2: Authenticated user joins a public group chat or an invite-enabled group
           (
             existing().type == 'group' &&
-            existing().isPublicGroup == true &&
+            (existing().isPublicGroup == true || existing().inviteLinkEnabled == true) &&
             !(request.auth.uid in existing().participantIds) &&
             request.auth.uid in incoming().participantIds &&
             incoming().participantIds.size() == existing().participantIds.size() + 1 &&
@@ -623,8 +802,10 @@ service cloud.firestore {
             request.auth.uid != existing().createdBy &&
             request.auth.uid in existing().participantIds &&
             !(request.auth.uid in incoming().participantIds) &&
+            !(request.auth.uid in incoming().adminIds) &&
             incoming().participantIds.size() == existing().participantIds.size() - 1 &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['participantIds', 'updatedAt'])
+            incoming().adminIds.size() >= 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['participantIds', 'adminIds', 'updatedAt'])
           ) ||
           // Action 4: Group admin adds another gamer
           (
@@ -632,13 +813,47 @@ service cloud.firestore {
             request.auth.uid in existing().adminIds &&
             incoming().participantIds.size() == existing().participantIds.size() + 1 &&
             incoming().diff(existing()).affectedKeys().hasOnly(['participantIds', 'updatedAt'])
+          ) ||
+          // Action 5: Group admin removes another non-creator member
+          (
+            existing().type == 'group' &&
+            request.auth.uid in existing().adminIds &&
+            existing().createdBy in incoming().participantIds &&
+            existing().createdBy in incoming().adminIds &&
+            incoming().participantIds.size() == existing().participantIds.size() - 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['participantIds', 'adminIds', 'updatedAt'])
+          ) ||
+          // Action 6: Group admin promotes or demotes member admin role
+          (
+            existing().type == 'group' &&
+            request.auth.uid in existing().adminIds &&
+            existing().createdBy in incoming().adminIds &&
+            incoming().adminIds.size() >= 1 &&
+            incoming().adminIds.size() <= 10 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['adminIds', 'updatedAt'])
+          ) ||
+          // Action 7: WhatsApp Group Settings & Info updates
+          (
+            existing().type == 'group' &&
+            request.auth.uid in existing().adminIds &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'description', 'avatarUrl', 'isPublicGroup',
+              'onlyAdminsCanSend', 'onlyAdminsCanEditInfo', 'approveNewMembers',
+              'inviteLinkEnabled', 'inviteCode', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().type == 'group' &&
+            request.auth.uid in existing().participantIds &&
+            (!('onlyAdminsCanEditInfo' in existing()) || existing().onlyAdminsCanEditInfo == false) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'avatarUrl', 'updatedAt'])
           )
         );
-      allow delete: if isVerifiedUser() && isValidId(chatId) && existing().createdBy == request.auth.uid;
+      allow delete: if isVerifiedUser() && isValidId(chatId) && (existing().createdBy == request.auth.uid || isAdmin());
 
       match /members/{userId} {
-        allow get: if isValidId(chatId) && isValidId(userId) && canReadChat(chatId);
-        allow list: if isValidId(chatId) && canReadChat(chatId);
+        allow get: if isValidId(chatId) && isValidId(userId) && (isAdmin() || canReadChat(chatId));
+        allow list: if isValidId(chatId) && (isAdmin() || canReadChat(chatId));
         allow create: if isVerifiedUser() &&
           isValidId(chatId) &&
           isValidId(userId) &&
@@ -646,42 +861,222 @@ service cloud.firestore {
           incoming().joinedAt == request.time &&
           incoming().lastReadAt == request.time &&
           (
-            (isOwner(userId) && getAfter(/databases/$(database)/documents/chats/$(chatId)).data.isPublicGroup == true) ||
+            (
+              isOwner(userId) &&
+              (
+                getAfter(/databases/$(database)/documents/chats/$(chatId)).data.isPublicGroup == true ||
+                getAfter(/databases/$(database)/documents/chats/$(chatId)).data.inviteLinkEnabled == true
+              )
+            ) ||
             getAfter(/databases/$(database)/documents/chats/$(chatId)).data.createdBy == request.auth.uid ||
             (exists(/databases/$(database)/documents/chats/$(chatId)) && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.adminIds)
           );
         allow update: if isVerifiedUser() &&
           isValidId(chatId) &&
           isValidId(userId) &&
-          isOwner(userId) &&
           isValidChatMember(incoming(), chatId, userId) &&
           incoming().userId == existing().userId &&
           incoming().chatId == existing().chatId &&
-          incoming().role == existing().role &&
           incoming().joinedAt == existing().joinedAt &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['lastReadAt', 'displayName', 'handle', 'avatarUrl']);
+          (
+            (
+              isOwner(userId) &&
+              incoming().role == existing().role &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['lastReadAt', 'displayName', 'handle', 'avatarUrl'])
+            ) ||
+            (
+              exists(/databases/$(database)/documents/chats/$(chatId)) &&
+              request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.adminIds &&
+              get(/databases/$(database)/documents/chats/$(chatId)).data.createdBy != userId &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['role'])
+            )
+          );
         allow delete: if isVerifiedUser() &&
           isValidId(chatId) &&
           isValidId(userId) &&
-          isOwner(userId) &&
+          (
+            isOwner(userId) ||
+            isAdmin() ||
+            (exists(/databases/$(database)/documents/chats/$(chatId)) && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.adminIds)
+          ) &&
           get(/databases/$(database)/documents/chats/$(chatId)).data.createdBy != userId;
       }
 
       match /messages/{messageId} {
-        allow get: if isValidId(chatId) && isValidId(messageId) && canReadChat(chatId);
-        allow list: if isValidId(chatId) && canReadChat(chatId);
+        allow get: if isValidId(chatId) && isValidId(messageId) && (isAdmin() || canReadChat(chatId));
+        allow list: if isValidId(chatId) && (isAdmin() || canReadChat(chatId));
         allow create: if isVerifiedUser() &&
           isValidId(chatId) &&
           isValidId(messageId) &&
           isValidChatMessage(incoming(), chatId) &&
           incoming().senderId == request.auth.uid &&
           incoming().createdAt == request.time &&
-          isChatParticipant(chatId);
-        allow update: if false;
+          isChatParticipant(chatId) &&
+          (
+            !('onlyAdminsCanSend' in get(/databases/$(database)/documents/chats/$(chatId)).data) ||
+            get(/databases/$(database)/documents/chats/$(chatId)).data.onlyAdminsCanSend == false ||
+            request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.adminIds
+          );
+        allow update: if isVerifiedUser() &&
+          isValidId(chatId) &&
+          isValidId(messageId) &&
+          isValidChatMessage(incoming(), chatId) &&
+          isChatParticipant(chatId) &&
+          existing().senderId == request.auth.uid &&
+          existing().type == 'text' &&
+          incoming().senderId == existing().senderId &&
+          incoming().chatId == existing().chatId &&
+          incoming().type == existing().type &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().editedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['text', 'editedAt']);
         allow delete: if isVerifiedUser() &&
           isValidId(chatId) &&
           isValidId(messageId) &&
-          existing().senderId == request.auth.uid;
+          (
+            existing().senderId == request.auth.uid ||
+            isAdmin() ||
+            (exists(/databases/$(database)/documents/chats/$(chatId)) && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.adminIds)
+          );
+      }
+    }
+
+    // Arena Competitive Tournaments & Brackets
+    match /tournaments/{tournamentId} {
+      allow get: if isValidId(tournamentId) && (resource == null || existing().visibility == 'public' || isAdmin());
+      allow list: if isAdmin() || existing().visibility == 'public';
+      allow create: if isVerifiedUser() &&
+        isValidId(tournamentId) &&
+        isValidTournament(incoming()) &&
+        incoming().organizerId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().participantCount == 0 &&
+        incoming().participantIds.size() == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(tournamentId) &&
+        isValidTournament(incoming()) &&
+        incoming().organizerId == existing().organizerId &&
+        incoming().maxParticipants == existing().maxParticipants &&
+        incoming().visibility == existing().visibility &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Verified player joins an open tournament
+          (
+            existing().status == 'open' &&
+            !(request.auth.uid in existing().participantIds) &&
+            request.auth.uid in incoming().participantIds &&
+            incoming().participantIds.size() == existing().participantIds.size() + 1 &&
+            incoming().participantCount == existing().participantCount + 1 &&
+            incoming().participantCount <= existing().maxParticipants &&
+            existsAfter(/databases/$(database)/documents/tournaments/$(tournamentId)/participants/$(request.auth.uid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['participantIds', 'participantCount', 'updatedAt'])
+          ) ||
+          // Action 2: Player leaves an open tournament
+          (
+            existing().status == 'open' &&
+            request.auth.uid in existing().participantIds &&
+            !(request.auth.uid in incoming().participantIds) &&
+            incoming().participantIds.size() == existing().participantIds.size() - 1 &&
+            incoming().participantCount == existing().participantCount - 1 &&
+            !existsAfter(/databases/$(database)/documents/tournaments/$(tournamentId)/participants/$(request.auth.uid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['participantIds', 'participantCount', 'updatedAt'])
+          ) ||
+          // Action 3: Organizer starts open bracket
+          (
+            existing().organizerId == request.auth.uid &&
+            existing().status == 'open' &&
+            incoming().status == 'active' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          ) ||
+          // Action 4: Kodax Admin finalizes tournament & crowns Champion
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'championId', 'championName', 'updatedAt'])
+          )
+        );
+      allow delete: if isVerifiedUser() &&
+        isValidId(tournamentId) &&
+        ((existing().organizerId == request.auth.uid && existing().status == 'open') || isAdmin());
+
+      match /participants/{userId} {
+        allow get: if isValidId(tournamentId) && isValidId(userId);
+        allow list: if isValidId(tournamentId) && existing().tournamentId == tournamentId;
+        allow create: if isVerifiedUser() &&
+          isOwner(userId) &&
+          isValidId(tournamentId) &&
+          isValidId(userId) &&
+          isValidTournamentParticipant(incoming(), tournamentId, userId) &&
+          incoming().joinedAt == request.time &&
+          exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+          getAfter(/databases/$(database)/documents/tournaments/$(tournamentId)).data.participantCount ==
+            get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.participantCount + 1;
+        allow update: if false;
+        allow delete: if isVerifiedUser() &&
+          isOwner(userId) &&
+          isValidId(tournamentId) &&
+          isValidId(userId) &&
+          exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+          get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.status == 'open' &&
+          getAfter(/databases/$(database)/documents/tournaments/$(tournamentId)).data.participantCount ==
+            get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.participantCount - 1;
+      }
+
+      match /matches/{matchId} {
+        allow get: if isValidId(tournamentId) && isValidId(matchId);
+        allow list: if isValidId(tournamentId) && existing().tournamentId == tournamentId;
+        allow create: if isVerifiedUser() &&
+          isValidId(tournamentId) &&
+          isValidId(matchId) &&
+          isValidTournamentMatch(incoming(), tournamentId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+          (get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.organizerId == request.auth.uid || isAdmin());
+        allow update: if isVerifiedUser() &&
+          isValidId(tournamentId) &&
+          isValidId(matchId) &&
+          isValidTournamentMatch(incoming(), tournamentId) &&
+          incoming().tournamentId == existing().tournamentId &&
+          incoming().round == existing().round &&
+          incoming().matchIndex == existing().matchIndex &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+          (
+            // Organizer manages room code or links match stream
+            (
+              get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.organizerId == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['roomCode', 'liveStreamId', 'updatedAt'])
+            ) ||
+            // Match participant submits post-match proof screenshot or match live stream link
+            (
+              (request.auth.uid == existing().playerAId || request.auth.uid == existing().playerBId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'proofUrl', 'proofSubmittedBy', 'proofSubmittedByName', 'proofNote',
+                'proofSubmittedAt', 'liveStreamId', 'updatedAt'
+              ]) &&
+              (!('proofSubmittedAt' in incoming()) || incoming().proofSubmittedAt == request.time) &&
+              (!('proofSubmittedBy' in incoming()) || incoming().proofSubmittedBy == request.auth.uid)
+            ) ||
+            // Kodax Admin approves match result, records scores, and advances bracket winner
+            (
+              isAdmin() &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'playerAId', 'playerAName', 'playerBId', 'playerBName',
+                'scoreA', 'scoreB', 'winnerId', 'winnerName', 'roomCode', 'status',
+                'approvedByEmail', 'approvedAt', 'updatedAt'
+              ]) &&
+              (!('approvedAt' in incoming()) || incoming().approvedAt == request.time)
+            )
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(tournamentId) &&
+          isValidId(matchId) &&
+          exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
+          (get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.organizerId == request.auth.uid || isAdmin());
       }
     }
   }

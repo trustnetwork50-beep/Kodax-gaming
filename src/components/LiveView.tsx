@@ -36,13 +36,15 @@ import {
   Radio,
   Send,
   StopCircle,
+  UserCheck,
+  UserPlus,
   Users,
   Video,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { GENERATED_ASSETS, STARTER_STREAMS } from '../data/starterData';
+import { GENERATED_ASSETS } from '../data/starterData';
 import {
   FeedPost,
   GamerDirectoryEntry,
@@ -60,7 +62,9 @@ import {
   getVideoPosterUrl,
   optimizeMediaDeliveryUrl,
 } from '../utils/cloudinary';
+import { canStartDirectMessage, followUser, unfollowUser } from '../utils/follows';
 import { formatCompactNumber } from '../utils/media';
+import { getThoughtTheme } from '../utils/thoughtThemes';
 import { ZegoLiveStage } from './ZegoLiveStage';
 
 interface LiveViewProps {
@@ -70,6 +74,8 @@ interface LiveViewProps {
   onExitLive?: () => void;
   onStartDirectChat?: (gamer: GamerDirectoryEntry) => void;
   requestedStreamId?: string | null;
+  prefillLive?: { title: string; gameTitle: string } | null;
+  onClearPrefillLive?: () => void;
 }
 
 export function LiveView({
@@ -79,8 +85,11 @@ export function LiveView({
   onExitLive,
   onStartDirectChat,
   requestedStreamId = null,
+  prefillLive = null,
+  onClearPrefillLive,
 }: LiveViewProps) {
-  const [streams, setStreams] = useState<LiveStream[]>(STARTER_STREAMS);
+  const [streams, setStreams] = useState<LiveStream[]>([]);
+  const [streamsLoading, setStreamsLoading] = useState(true);
   const [activeIndex, setActiveIndex] = useState(0);
   const [showChat, setShowChat] = useState(true);
   const [comments, setComments] = useState<LiveComment[]>([]);
@@ -109,19 +118,40 @@ export function LiveView({
   const [streamerModalLoading, setStreamerModalLoading] = useState(false);
   const [streamerProfile, setStreamerProfile] = useState<UserProfile | null>(null);
   const [streamerPosts, setStreamerPosts] = useState<FeedPost[]>([]);
+  const [streamerFollowersCount, setStreamerFollowersCount] = useState<number>(0);
+  const [streamerDmNotice, setStreamerDmNotice] = useState<string | null>(null);
+
+  // Following / followers subscriptions
+  const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
+  const [followerIds, setFollowerIds] = useState<Set<string>>(new Set());
+  const [followBusyUid, setFollowBusyUid] = useState<string | null>(null);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
-  const activeStream = streams[activeIndex] || streams[0] || STARTER_STREAMS[0];
-  const isHost = Boolean(currentUserId && activeStream.hostId === currentUserId);
+  const activeStream: LiveStream | null = streams[activeIndex] || streams[0] || null;
+  const isHost = Boolean(currentUserId && activeStream && activeStream.hostId === currentUserId);
   const hasRealZegoRoom = Boolean(
-    activeStream.zegoRoomId && activeStream.isLive && !activeStream.isStarter
+    activeStream && activeStream.zegoRoomId && activeStream.isLive
   );
-  const commentsAllowed = activeStream.allowComments !== false;
-  const cachedHostProfile = activeStream.hostId ? hostProfilesCache[activeStream.hostId] : undefined;
+  const commentsAllowed = activeStream ? activeStream.allowComments !== false : false;
+  const cachedHostProfile = activeStream?.hostId
+    ? hostProfilesCache[activeStream.hostId]
+    : undefined;
   const activeHostAvatar =
-    activeStream.hostAvatar ||
+    activeStream?.hostAvatar ||
     cachedHostProfile?.avatarUrl ||
     (isHost ? profile?.avatarUrl : undefined);
+
+  useEffect(() => {
+    if (!prefillLive) return;
+    setStreamTitle(prefillLive.title.slice(0, 120));
+    setStreamGame(prefillLive.gameTitle.slice(0, 60));
+    if (currentUserId && profile) {
+      setGoLiveOpen(true);
+    } else {
+      onRequireAuth();
+    }
+    onClearPrefillLive?.();
+  }, [prefillLive, currentUserId, profile, onRequireAuth, onClearPrefillLive]);
 
   // Check if live video service is ready
   useEffect(() => {
@@ -176,16 +206,17 @@ export function LiveView({
     const syncCombined = () => {
       const mergedMap = new Map<string, LiveStream>();
       ownDocs.forEach((s) => {
-        if (s.isLive) mergedMap.set(s.id, s);
+        if (s.isLive && !s.id.startsWith('starter-stream-')) mergedMap.set(s.id, s);
       });
       publicDocs.forEach((s) => {
-        if (s.isLive) mergedMap.set(s.id, s);
+        if (s.isLive && !s.id.startsWith('starter-stream-')) mergedMap.set(s.id, s);
       });
       const liveOnly = Array.from(mergedMap.values()).sort(
         (a, b) => b.startedAtMs - a.startedAtMs
       );
+      setStreamsLoading(false);
       if (liveOnly.length === 0) {
-        setStreams(STARTER_STREAMS);
+        setStreams([]);
         setActiveIndex(0);
         setLiveNotice(null);
         setLiveRoomViewerCount(null);
@@ -209,6 +240,7 @@ export function LiveView({
         syncCombined();
       },
       (error) => {
+        setStreamsLoading(false);
         handleFirestoreError(error, OperationType.LIST, 'streams');
       }
     );
@@ -260,6 +292,7 @@ export function LiveView({
           coverUrl: data.coverUrl ? String(data.coverUrl) : undefined,
           favoriteGame: data.favoriteGame ? String(data.favoriteGame) : 'Free Fire',
           region: data.region ? String(data.region) : 'Global',
+          dmPrivacy: data.dmPrivacy === 'mutuals' ? 'mutuals' : 'everyone',
         };
         setHostProfilesCache((prev) => ({ ...prev, [hostId]: loaded }));
       })
@@ -271,6 +304,44 @@ export function LiveView({
       cancelled = true;
     };
   }, [activeStream?.id, activeStream?.hostId, activeStream?.isStarter]);
+
+  // Subscribe to current user's following & followers sets
+  useEffect(() => {
+    if (!currentUserId) {
+      setFollowingIds(new Set());
+      setFollowerIds(new Set());
+      return;
+    }
+
+    const unsubFollowing = onSnapshot(
+      query(
+        collection(db, 'users', currentUserId, 'following'),
+        where('userId', '==', currentUserId),
+        limit(200)
+      ),
+      (snap) => {
+        setFollowingIds(new Set(snap.docs.map((d) => d.id)));
+      },
+      () => {}
+    );
+
+    const unsubFollowers = onSnapshot(
+      query(
+        collection(db, 'users', currentUserId, 'followers'),
+        where('userId', '==', currentUserId),
+        limit(200)
+      ),
+      (snap) => {
+        setFollowerIds(new Set(snap.docs.map((d) => d.id)));
+      },
+      () => {}
+    );
+
+    return () => {
+      unsubFollowing();
+      unsubFollowers();
+    };
+  }, [currentUserId]);
 
   // Jump to requested stream when navigated externally
   useEffect(() => {
@@ -320,25 +391,8 @@ export function LiveView({
 
   // Subscribe to live comments on active stream
   useEffect(() => {
-    if (!activeStream || activeStream.isStarter) {
-      setComments([
-        {
-          id: 'preview-c1',
-          streamId: activeStream?.id || 'starter',
-          authorId: 'kodax-fan-1',
-          authorName: 'Devon_K',
-          text: 'Clean peek on B main, tracking on point.',
-          createdAtMs: Date.now() - 45000,
-        },
-        {
-          id: 'preview-c2',
-          streamId: activeStream?.id || 'starter',
-          authorId: 'kodax-fan-2',
-          authorName: 'MinaPlays',
-          text: 'Broadcast clarity looks unreal.',
-          createdAtMs: Date.now() - 18000,
-        },
-      ]);
+    if (!activeStream) {
+      setComments([]);
       return;
     }
 
@@ -441,8 +495,39 @@ export function LiveView({
     }
   };
 
+  const handleToggleFollowStreamer = async () => {
+    if (!streamerProfile) return;
+    if (!currentUserId || !profile) {
+      setStreamerModalOpen(false);
+      onRequireAuth();
+      return;
+    }
+    if (streamerProfile.uid === currentUserId || followBusyUid === streamerProfile.uid) return;
+
+    const alreadyFollowing = followingIds.has(streamerProfile.uid);
+    setFollowBusyUid(streamerProfile.uid);
+    setStreamerDmNotice(null);
+    try {
+      if (alreadyFollowing) {
+        await unfollowUser(currentUserId, streamerProfile.uid);
+        setStreamerFollowersCount((c) => Math.max(0, c - 1));
+      } else {
+        await followUser(currentUserId, profile, {
+          uid: streamerProfile.uid,
+          displayName: streamerProfile.displayName,
+          handle: streamerProfile.handle,
+          avatarUrl: streamerProfile.avatarUrl,
+        });
+        setStreamerFollowersCount((c) => c + 1);
+      }
+    } finally {
+      setFollowBusyUid(null);
+    }
+  };
+
   const handleOpenStreamerProfile = async () => {
     if (!activeStream) return;
+    setStreamerDmNotice(null);
     setStreamerModalOpen(true);
 
     if (activeStream.isStarter) {
@@ -457,6 +542,7 @@ export function LiveView({
         region: 'Global',
       });
       setStreamerPosts([]);
+      setStreamerFollowersCount(0);
       setStreamerModalLoading(false);
       return;
     }
@@ -474,7 +560,7 @@ export function LiveView({
     setStreamerModalLoading(true);
 
     try {
-      const [userSnap, postsSnap] = await Promise.all([
+      const [userSnap, postsSnap, followersSnap] = await Promise.all([
         cached ? Promise.resolve(null) : getDoc(doc(db, 'users', activeStream.hostId)),
         getDocs(
           query(
@@ -484,7 +570,16 @@ export function LiveView({
             limit(30)
           )
         ),
+        getDocs(
+          query(
+            collection(db, 'users', activeStream.hostId, 'followers'),
+            where('userId', '==', activeStream.hostId),
+            limit(200)
+          )
+        ),
       ]);
+
+      setStreamerFollowersCount(followersSnap.size);
 
       if (userSnap && userSnap.exists()) {
         const data = userSnap.data();
@@ -497,6 +592,7 @@ export function LiveView({
           coverUrl: data.coverUrl ? String(data.coverUrl) : undefined,
           favoriteGame: data.favoriteGame ? String(data.favoriteGame) : activeStream.gameTitle,
           region: data.region ? String(data.region) : 'Global',
+          dmPrivacy: data.dmPrivacy === 'mutuals' ? 'mutuals' : 'everyone',
         };
         setHostProfilesCache((prev) => ({ ...prev, [activeStream.hostId]: loadedUser }));
         setStreamerProfile(loadedUser);
@@ -513,6 +609,7 @@ export function LiveView({
             authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
             type: (data.type as PostType) || 'thought',
             content: String(data.content || ''),
+            thoughtBg: data.thoughtBg ? String(data.thoughtBg) : undefined,
             mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
             mediaChunkCount:
               typeof data.mediaChunkCount === 'number' ? data.mediaChunkCount : undefined,
@@ -626,158 +723,22 @@ export function LiveView({
 
   return (
     <div className="relative h-dvh w-full overflow-hidden bg-[#0A0A0C] text-white select-none">
-      {/* Poster / Fallback Stage */}
-      <motion.img
-        key={activeStream.id}
-        initial={{ opacity: 0.6, scale: 1.03 }}
-        animate={{ opacity: 1, scale: 1 }}
-        transition={{ duration: 0.35 }}
-        src={activeStream.posterUrl}
-        alt={activeStream.title}
-        referrerPolicy="no-referrer"
-        className="absolute inset-0 w-full h-full object-cover"
-      />
-
-      {/* Real-Time Live WebRTC Stage */}
-      {hasRealZegoRoom &&
-        liveServiceReady &&
-        currentUserId &&
-        profile &&
-        activeStream.zegoRoomId &&
-        (isHost || activeStream.audience !== 'private') && (
-          <ZegoLiveStage
-            key={`${activeStream.zegoRoomId}_${isHost ? 'host' : 'audience'}_${liveRetryNonce}`}
-            roomId={activeStream.zegoRoomId}
-            isHost={isHost}
-            userId={currentUserId}
-            userName={profile.displayName}
-            streamSource={activeStream.streamSource || 'camera'}
-            initialMuted={Boolean(activeStream.startMuted)}
-            onStreamSourceChange={(nextSource) => {
-              if (!isHost || activeStream.isStarter) return;
-              void updateDoc(doc(db, 'streams', activeStream.id), {
-                streamSource: nextSource,
-                updatedAt: serverTimestamp(),
-              }).catch(() => {});
-            }}
-            onStatusChange={(_status, msg) => {
-              setLiveNotice(msg || null);
-            }}
-            onViewerCountChange={(count) => setLiveRoomViewerCount(count)}
-            onLeaveRoom={() => {
-              if (isHost) void handleEndStream();
-            }}
-          />
-        )}
-
-      {/* Contrast Scrims */}
-      <div className="absolute inset-x-0 top-0 h-24 bg-gradient-to-b from-black/70 via-black/25 to-transparent pointer-events-none z-10" />
-      <div className="absolute inset-x-0 bottom-0 h-52 bg-gradient-to-t from-black/85 via-black/40 to-transparent pointer-events-none z-10" />
-
-      {/* Sign-in Prompt for Audience joining Live Room */}
-      {hasRealZegoRoom && !currentUserId && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center p-6 pointer-events-none">
-          <button
-            type="button"
-            onClick={onRequireAuth}
-            className="pointer-events-auto min-h-[48px] px-6 rounded-full bg-white text-[#0A0A0C] text-base font-bold flex items-center gap-2 shadow-2xl hover:bg-zinc-200 transition-colors"
-          >
-            <LogIn className="w-5 h-5" />
-            <span>
-              {activeStream.audience === 'gamers'
-                ? 'Sign in (Kodax Gamers Only)'
-                : 'Sign in to Watch Live Feed'}
-            </span>
-          </button>
-        </div>
-      )}
-
-      {/* Compact Top Overlay */}
-      <div className="relative z-20 px-3 pt-3 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          {onExitLive && (
-            <button
-              type="button"
-              onClick={onExitLive}
-              aria-label="Exit live"
-              className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors shrink-0"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-          )}
-
-          {/* Streamer Profile Picture & Name (Tap to view streamer profile) */}
-          <button
-            type="button"
-            onClick={() => void handleOpenStreamerProfile()}
-            aria-label={`View ${activeStream.hostName} profile`}
-            className="flex items-center gap-2 min-w-0 bg-black/45 hover:bg-black/65 backdrop-blur-xl border border-white/15 rounded-full py-1 pl-1 pr-3 transition-colors text-left"
-          >
-            <div className="w-8 h-8 rounded-full bg-white text-[#0A0A0C] flex items-center justify-center text-[11px] font-bold shrink-0 overflow-hidden ring-1 ring-white/40">
-              {activeHostAvatar ? (
-                <img
-                  src={activeHostAvatar}
-                  alt={activeStream.hostName}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                activeStream.hostName.slice(0, 2).toUpperCase()
-              )}
-            </div>
-            <div className="min-w-0 flex items-center gap-1.5">
-              <span className="font-display text-xs sm:text-sm font-bold truncate text-white max-w-[96px] sm:max-w-[180px]">
-                {activeStream.hostName}
-              </span>
-              {activeStream.isLive && (
-                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-red-400 shrink-0">
-                  <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
-                  LIVE
-                </span>
-              )}
-            </div>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Audience Count */}
-          <div
-            aria-label="Audience count"
-            className="h-9 px-2.5 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center gap-1 text-xs font-bold text-white"
-          >
-            <Eye className="w-3.5 h-3.5 text-white/80" />
-            <span className="font-mono-nums">
-              {formatCompactNumber(
-                liveRoomViewerCount && liveRoomViewerCount > activeStream.viewerCount
-                  ? liveRoomViewerCount
-                  : activeStream.viewerCount
-              )}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowChat((s) => !s)}
-            aria-label={showChat ? 'Hide live comments' : 'Show live comments'}
-            className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
-          >
-            {showChat ? (
-              <MessageSquare className="w-4 h-4" />
+      {!activeStream ? (
+        <div className="relative h-full w-full flex flex-col justify-between p-4 bg-[#0A0A0C]">
+          <div className="flex items-center justify-between">
+            {onExitLive ? (
+              <button
+                type="button"
+                onClick={onExitLive}
+                aria-label="Exit live"
+                className="w-10 h-10 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-white hover:bg-white/20 transition-colors"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
             ) : (
-              <MessageSquareOff className="w-4 h-4" />
+              <div />
             )}
-          </button>
 
-          {isHost && activeStream.isLive && !activeStream.isStarter ? (
-            <button
-              type="button"
-              onClick={() => void handleEndStream()}
-              className="h-9 px-3 rounded-full bg-red-600 text-white text-xs font-bold flex items-center gap-1 hover:bg-red-500 transition-colors whitespace-nowrap"
-            >
-              <StopCircle className="w-3.5 h-3.5" />
-              <span>End</span>
-            </button>
-          ) : (
             <button
               type="button"
               onClick={() => {
@@ -787,126 +748,332 @@ export function LiveView({
                 }
                 setGoLiveOpen(true);
               }}
-              className="h-9 px-3 rounded-full bg-white text-[#0A0A0C] text-xs font-bold flex items-center gap-1 hover:bg-zinc-200 transition-colors whitespace-nowrap"
+              className="min-h-[40px] px-4 rounded-full bg-white text-[#0A0A0C] text-xs font-bold flex items-center gap-1.5 hover:bg-zinc-200 transition-colors"
             >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Live</span>
+              <Plus className="w-4 h-4" />
+              <span>Go Live</span>
             </button>
-          )}
-        </div>
-      </div>
+          </div>
 
-      {/* Live Connection Notice / Retry Banner */}
-      {((!liveServiceReady && hasRealZegoRoom) || liveNotice) && (
-        <div className="relative z-20 px-3 mt-2 pr-14">
-          <div className="inline-flex flex-wrap items-center gap-2 rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 px-3 py-1.5 text-xs text-white/95 max-w-full">
-            <Radio className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="leading-snug">
-              {liveNotice || 'Live video service is currently unavailable.'}
-            </span>
-            {liveServiceReady && hasRealZegoRoom && liveNotice && (
+          <div className="max-w-sm mx-auto text-center space-y-4 px-4">
+            <div className="w-16 h-16 mx-auto rounded-3xl bg-white/10 border border-white/15 flex items-center justify-center">
+              <Radio className="w-8 h-8 text-white/80" />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="font-display text-2xl font-extrabold text-white">
+                {streamsLoading ? 'Checking live broadcasts...' : 'No live streams right now'}
+              </h2>
+              <p className="text-sm text-zinc-400 leading-relaxed">
+                {streamsLoading
+                  ? 'Looking for real-time player streams on Kodax.'
+                  : 'Only real player broadcasts appear here. Start your camera or screen share to stream an Arena match or gameplay.'}
+              </p>
+            </div>
+            {!streamsLoading && (
               <button
                 type="button"
                 onClick={() => {
-                  setLiveNotice(null);
-                  setLiveRetryNonce((n) => n + 1);
+                  if (!currentUserId) {
+                    onRequireAuth();
+                    return;
+                  }
+                  setGoLiveOpen(true);
                 }}
-                className="px-2.5 py-1 rounded-full bg-white text-[#0A0A0C] text-[11px] font-bold hover:bg-zinc-200 transition-colors shrink-0"
+                className="min-h-[48px] px-7 rounded-full bg-white text-[#0A0A0C] text-sm font-bold inline-flex items-center gap-2 hover:bg-zinc-200 transition-colors"
               >
-                Retry
+                <Radio className="w-4 h-4 text-red-600" />
+                <span>Start Live Broadcast</span>
               </button>
             )}
           </div>
+
+          <div className="h-8" />
         </div>
-      )}
+      ) : (
+        <>
+          {/* Poster / Fallback Stage */}
+          <motion.img
+            key={activeStream.id}
+            initial={{ opacity: 0.6, scale: 1.03 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.35 }}
+            src={activeStream.posterUrl}
+            alt={activeStream.title}
+            referrerPolicy="no-referrer"
+            className="absolute inset-0 w-full h-full object-cover"
+          />
 
-      {/* Slim Upper-Right Stream Switcher (clear of bottom-right controls) */}
-      {streams.length > 1 && (
-        <div className="absolute right-3 top-16 z-20 flex flex-col items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setActiveIndex((i) => (i - 1 + streams.length) % streams.length)}
-            aria-label="Previous live stream"
-            className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
-          >
-            <ChevronUp className="w-4 h-4" />
-          </button>
-          <span className="text-[11px] font-bold font-mono-nums text-white/85 px-1.5 py-0.5 rounded-full bg-black/40">
-            {activeIndex + 1}/{streams.length}
-          </span>
-          <button
-            type="button"
-            onClick={() => setActiveIndex((i) => (i + 1) % streams.length)}
-            aria-label="Next live stream"
-            className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
-          >
-            <ChevronDown className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+          {/* Real-Time Live WebRTC Stage */}
+          {hasRealZegoRoom &&
+            liveServiceReady &&
+            currentUserId &&
+            profile &&
+            activeStream.zegoRoomId &&
+            (isHost || activeStream.audience !== 'private') && (
+              <ZegoLiveStage
+                key={`${activeStream.zegoRoomId}_${isHost ? 'host' : 'audience'}_${liveRetryNonce}`}
+                roomId={activeStream.zegoRoomId}
+                isHost={isHost}
+                userId={currentUserId}
+                userName={profile.displayName}
+                streamSource={activeStream.streamSource || 'camera'}
+                initialMuted={Boolean(activeStream.startMuted)}
+                onStreamSourceChange={(nextSource) => {
+                  if (!isHost) return;
+                  void updateDoc(doc(db, 'streams', activeStream.id), {
+                    streamSource: nextSource,
+                    updatedAt: serverTimestamp(),
+                  }).catch(() => {});
+                }}
+                onStatusChange={(_status, msg) => {
+                  setLiveNotice(msg || null);
+                }}
+                onViewerCountChange={(count) => setLiveRoomViewerCount(count)}
+                onLeaveRoom={() => {
+                  if (isHost) void handleEndStream();
+                }}
+              />
+            )}
 
-      {/* TikTok-style Boundary-Free Bottom Comments & Title Bar */}
-      <div className="absolute inset-x-0 bottom-3 pb-[env(safe-area-inset-bottom)] z-20 max-w-2xl mx-auto px-3.5 space-y-2">
-        {showChat && commentsAllowed && (
-          <div
-            ref={chatScrollRef}
-            className="max-h-32 sm:max-h-36 overflow-y-auto no-scrollbar space-y-1.5 pr-14"
-          >
-            {comments.map((c) => (
-              <div
-                key={c.id}
-                className="text-[13.5px] sm:text-sm leading-snug drop-shadow-[0_1.5px_6px_rgba(0,0,0,0.95)]"
-              >
-                <span className="font-bold text-white/80 mr-1.5">{c.authorName}</span>
-                <span className="text-white font-medium break-words">{c.text}</span>
-              </div>
-            ))}
-          </div>
-        )}
+          {/* Contrast Scrims */}
+          <div className="absolute inset-x-0 top-0 h-24 bg-gradient-to-b from-black/70 via-black/25 to-transparent pointer-events-none z-10" />
+          <div className="absolute inset-x-0 bottom-0 h-52 bg-gradient-to-t from-black/85 via-black/40 to-transparent pointer-events-none z-10" />
 
-        <div className="flex items-center justify-between gap-2 pr-14">
-          <p className="text-xs sm:text-sm font-semibold text-white truncate drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
-            {activeStream.title} · {activeStream.gameTitle}
-            {activeStream.audience === 'private' ? ' · Private' : ''}
-          </p>
-        </div>
-
-        {commentsAllowed ? (
-          <form onSubmit={handleSendComment} className="flex items-center gap-2 max-w-md pr-12">
-            <input
-              type="text"
-              value={commentText}
-              onChange={(e) => setCommentText(e.target.value)}
-              maxLength={VALIDATION_LIMITS.LIVE_COMMENT_MAX}
-              placeholder={currentUserId ? 'Add comment...' : 'Sign in to comment...'}
-              className="flex-1 min-h-[42px] rounded-full bg-black/40 backdrop-blur-md px-4 text-sm text-white placeholder:text-white/65 focus:outline-none focus:ring-2 focus:ring-white/50"
-            />
-            <button
-              type="submit"
-              disabled={sending || !commentText.trim()}
-              aria-label="Send live comment"
-              className="w-[42px] h-[42px] rounded-full bg-white text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 disabled:opacity-45 transition-colors shrink-0"
-            >
-              <Send className="w-4 h-4" />
-            </button>
-          </form>
-        ) : (
-          <div className="flex items-center gap-3 pr-14 py-1">
-            <span className="text-xs font-medium text-white/80 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
-              Comments are turned off
-            </span>
-            {isHost && !activeStream.isStarter && (
+          {/* Sign-in Prompt for Audience joining Live Room */}
+          {hasRealZegoRoom && !currentUserId && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center p-6 pointer-events-none">
               <button
                 type="button"
-                onClick={() => void handleToggleAllowComments()}
-                className="text-xs font-bold text-white underline underline-offset-2 hover:text-white/80"
+                onClick={onRequireAuth}
+                className="pointer-events-auto min-h-[48px] px-6 rounded-full bg-white text-[#0A0A0C] text-base font-bold flex items-center gap-2 shadow-2xl hover:bg-zinc-200 transition-colors"
               >
-                Enable comments
+                <LogIn className="w-5 h-5" />
+                <span>
+                  {activeStream.audience === 'gamers'
+                    ? 'Sign in (Kodax Gamers Only)'
+                    : 'Sign in to Watch Live Feed'}
+                </span>
               </button>
+            </div>
+          )}
+
+          {/* Compact Top Overlay */}
+          <div className="relative z-20 px-3 pt-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              {onExitLive && (
+                <button
+                  type="button"
+                  onClick={onExitLive}
+                  aria-label="Exit live"
+                  className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors shrink-0"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+              )}
+
+              {/* Streamer Profile Picture & Name (Tap to view streamer profile) */}
+              <button
+                type="button"
+                onClick={() => void handleOpenStreamerProfile()}
+                aria-label={`View ${activeStream.hostName} profile`}
+                className="flex items-center gap-2 min-w-0 bg-black/45 hover:bg-black/65 backdrop-blur-xl border border-white/15 rounded-full py-1 pl-1 pr-3 transition-colors text-left"
+              >
+                <div className="w-8 h-8 rounded-full bg-white text-[#0A0A0C] flex items-center justify-center text-[11px] font-bold shrink-0 overflow-hidden ring-1 ring-white/40">
+                  {activeHostAvatar ? (
+                    <img
+                      src={activeHostAvatar}
+                      alt={activeStream.hostName}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    activeStream.hostName.slice(0, 2).toUpperCase()
+                  )}
+                </div>
+                <div className="min-w-0 flex items-center gap-1.5">
+                  <span className="font-display text-xs sm:text-sm font-bold truncate text-white max-w-[96px] sm:max-w-[180px]">
+                    {activeStream.hostName}
+                  </span>
+                  {activeStream.isLive && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-red-400 shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+                      LIVE
+                    </span>
+                  )}
+                </div>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Audience Count */}
+              <div
+                aria-label="Audience count"
+                className="h-9 px-2.5 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center gap-1 text-xs font-bold text-white"
+              >
+                <Eye className="w-3.5 h-3.5 text-white/80" />
+                <span className="font-mono-nums">
+                  {formatCompactNumber(
+                    liveRoomViewerCount && liveRoomViewerCount > activeStream.viewerCount
+                      ? liveRoomViewerCount
+                      : activeStream.viewerCount
+                  )}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowChat((s) => !s)}
+                aria-label={showChat ? 'Hide live comments' : 'Show live comments'}
+                className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
+              >
+                {showChat ? (
+                  <MessageSquare className="w-4 h-4" />
+                ) : (
+                  <MessageSquareOff className="w-4 h-4" />
+                )}
+              </button>
+
+              {isHost && activeStream.isLive ? (
+                <button
+                  type="button"
+                  onClick={() => void handleEndStream()}
+                  className="h-9 px-3 rounded-full bg-red-600 text-white text-xs font-bold flex items-center gap-1 hover:bg-red-500 transition-colors whitespace-nowrap"
+                >
+                  <StopCircle className="w-3.5 h-3.5" />
+                  <span>End</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!currentUserId) {
+                      onRequireAuth();
+                      return;
+                    }
+                    setGoLiveOpen(true);
+                  }}
+                  className="h-9 px-3 rounded-full bg-white text-[#0A0A0C] text-xs font-bold flex items-center gap-1 hover:bg-zinc-200 transition-colors whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Live</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Live Connection Notice / Retry Banner */}
+          {((!liveServiceReady && hasRealZegoRoom) || liveNotice) && (
+            <div className="relative z-20 px-3 mt-2 pr-14">
+              <div className="inline-flex flex-wrap items-center gap-2 rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 px-3 py-1.5 text-xs text-white/95 max-w-full">
+                <Radio className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="leading-snug">
+                  {liveNotice || 'Live video service is currently unavailable.'}
+                </span>
+                {liveServiceReady && hasRealZegoRoom && liveNotice && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLiveNotice(null);
+                      setLiveRetryNonce((n) => n + 1);
+                    }}
+                    className="px-2.5 py-1 rounded-full bg-white text-[#0A0A0C] text-[11px] font-bold hover:bg-zinc-200 transition-colors shrink-0"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Slim Upper-Right Stream Switcher */}
+          {streams.length > 1 && (
+            <div className="absolute right-3 top-16 z-20 flex flex-col items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setActiveIndex((i) => (i - 1 + streams.length) % streams.length)}
+                aria-label="Previous live stream"
+                className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
+              >
+                <ChevronUp className="w-4 h-4" />
+              </button>
+              <span className="text-[11px] font-bold font-mono-nums text-white/85 px-1.5 py-0.5 rounded-full bg-black/40">
+                {activeIndex + 1}/{streams.length}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveIndex((i) => (i + 1) % streams.length)}
+                aria-label="Next live stream"
+                className="w-9 h-9 rounded-full bg-black/50 backdrop-blur-xl border border-white/15 flex items-center justify-center text-white hover:bg-black/75 transition-colors"
+              >
+                <ChevronDown className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* TikTok-style Boundary-Free Bottom Comments & Title Bar */}
+          <div className="absolute inset-x-0 bottom-3 pb-[env(safe-area-inset-bottom)] z-20 max-w-2xl mx-auto px-3.5 space-y-2">
+            {showChat && commentsAllowed && (
+              <div
+                ref={chatScrollRef}
+                className="max-h-32 sm:max-h-36 overflow-y-auto no-scrollbar space-y-1.5 pr-14"
+              >
+                {comments.map((c) => (
+                  <div
+                    key={c.id}
+                    className="text-[13.5px] sm:text-sm leading-snug drop-shadow-[0_1.5px_6px_rgba(0,0,0,0.95)]"
+                  >
+                    <span className="font-bold text-white/80 mr-1.5">{c.authorName}</span>
+                    <span className="text-white font-medium break-words">{c.text}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pr-14">
+              <p className="text-xs sm:text-sm font-semibold text-white truncate drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
+                {activeStream.title} · {activeStream.gameTitle}
+                {activeStream.audience === 'private' ? ' · Private' : ''}
+              </p>
+            </div>
+
+            {commentsAllowed ? (
+              <form onSubmit={handleSendComment} className="flex items-center gap-2 max-w-md pr-12">
+                <input
+                  type="text"
+                  value={commentText}
+                  onChange={(e) => setCommentText(e.target.value)}
+                  maxLength={VALIDATION_LIMITS.LIVE_COMMENT_MAX}
+                  placeholder={currentUserId ? 'Add comment...' : 'Sign in to comment...'}
+                  className="flex-1 min-h-[42px] rounded-full bg-black/40 backdrop-blur-md px-4 text-sm text-white placeholder:text-white/65 focus:outline-none focus:ring-2 focus:ring-white/50"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !commentText.trim()}
+                  aria-label="Send live comment"
+                  className="w-[42px] h-[42px] rounded-full bg-white text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 disabled:opacity-45 transition-colors shrink-0"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center gap-3 pr-14 py-1">
+                <span className="text-xs font-medium text-white/80 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
+                  Comments are turned off
+                </span>
+                {isHost && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleAllowComments()}
+                    className="text-xs font-bold text-white underline underline-offset-2 hover:text-white/80"
+                  >
+                    Enable comments
+                  </button>
+                )}
+              </div>
             )}
           </div>
-        )}
-      </div>
+        </>
+      )}
 
       {/* Go Live Modal (with Screenshare, Mute, Disallow Comments, Audience) */}
       <AnimatePresence>
@@ -958,6 +1125,24 @@ export function LiveView({
                   <label className="block text-sm font-medium text-zinc-600 mb-1.5">
                     Game Title
                   </label>
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-2">
+                    {['Free Fire', 'PUBG Mobile', 'DLS 27', 'eFootball', 'FC Mobile', 'COD Mobile'].map(
+                      (g) => (
+                        <button
+                          key={g}
+                          type="button"
+                          onClick={() => setStreamGame(g)}
+                          className={`min-h-[34px] px-3 rounded-full text-xs font-semibold whitespace-nowrap shrink-0 border transition-colors ${
+                            streamGame === g
+                              ? 'bg-[#0A0A0C] text-white border-[#0A0A0C]'
+                              : 'bg-zinc-100 text-zinc-700 border-transparent hover:border-black/15'
+                          }`}
+                        >
+                          {g}
+                        </button>
+                      )
+                    )}
+                  </div>
                   <input
                     type="text"
                     required
@@ -1093,27 +1278,19 @@ export function LiveView({
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="w-full sm:max-w-md max-h-[86dvh] flex flex-col bg-white text-[#0A0A0C] rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl"
             >
-              {/* Cover Banner */}
-              <div className="relative h-28 bg-zinc-900 shrink-0">
-                <img
-                  src={streamerProfile.coverUrl || GENERATED_ASSETS.profileCover}
-                  alt={streamerProfile.displayName}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-black/25" />
+              <div className="flex items-center justify-end px-4 pt-3 shrink-0">
                 <button
                   type="button"
                   onClick={() => setStreamerModalOpen(false)}
                   aria-label="Close streamer profile"
-                  className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/55 text-white flex items-center justify-center hover:bg-black/80 transition-colors"
+                  className="w-9 h-9 rounded-full bg-zinc-100 text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 transition-colors"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
               <div className="flex-1 overflow-y-auto px-5 pb-6 no-scrollbar">
-                <div className="-mt-10 relative flex flex-col items-center text-center space-y-2.5">
+                <div className="relative flex flex-col items-center text-center space-y-2.5 pt-1">
                   <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-xl font-display font-bold shadow-md">
                     {streamerProfile.avatarUrl ? (
                       <img
@@ -1128,10 +1305,25 @@ export function LiveView({
                   </div>
 
                   <div>
-                    <h3 className="font-display text-xl font-bold text-[#0A0A0C]">
-                      {streamerProfile.displayName}
-                    </h3>
-                    <p className="text-sm text-zinc-500">@{streamerProfile.handle}</p>
+                    <div className="flex items-center justify-center gap-1.5">
+                      <h3 className="font-display text-xl font-bold text-[#0A0A0C]">
+                        {streamerProfile.displayName}
+                      </h3>
+                      {followingIds.has(streamerProfile.uid) &&
+                        followerIds.has(streamerProfile.uid) && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                            Mutual
+                          </span>
+                        )}
+                    </div>
+                    <p className="text-sm text-zinc-500">
+                      @{streamerProfile.handle}
+                      {' · '}
+                      <span className="font-semibold text-[#0A0A0C] font-mono-nums">
+                        {formatCompactNumber(streamerFollowersCount)}
+                      </span>{' '}
+                      followers
+                    </p>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-center gap-2 text-xs text-zinc-600">
@@ -1155,34 +1347,92 @@ export function LiveView({
                     </p>
                   )}
 
-                  {!activeStream.isStarter &&
-                    streamerProfile.uid !== currentUserId &&
-                    onStartDirectChat && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!currentUserId) {
-                            setStreamerModalOpen(false);
-                            onRequireAuth();
-                            return;
-                          }
-                          setStreamerModalOpen(false);
-                          onStartDirectChat({
-                            uid: streamerProfile.uid,
-                            displayName: streamerProfile.displayName,
-                            handle: streamerProfile.handle,
-                            avatarUrl: streamerProfile.avatarUrl,
-                            favoriteGame: streamerProfile.favoriteGame,
-                            searchable: true,
-                            updatedAtMs: Date.now(),
-                          });
-                        }}
-                        className="w-full min-h-[44px] rounded-full bg-[#0A0A0C] text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-zinc-800 transition-colors mt-1"
-                      >
-                        <MessageCircle className="w-4 h-4" />
-                        <span>Message</span>
-                      </button>
-                    )}
+                  {streamerProfile.uid !== currentUserId && (() => {
+                    const isFollowingStreamer = followingIds.has(streamerProfile.uid);
+                    const isFollowerStreamer = followerIds.has(streamerProfile.uid);
+                    const isMutual = isFollowingStreamer && isFollowerStreamer;
+                    const dmRestricted = !canStartDirectMessage(
+                      streamerProfile.dmPrivacy,
+                      isMutual
+                    );
+
+                    return (
+                      <div className="w-full space-y-2 mt-1">
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            disabled={followBusyUid === streamerProfile.uid}
+                            onClick={() => void handleToggleFollowStreamer()}
+                            className={`min-h-[44px] rounded-full text-sm font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 ${
+                              isFollowingStreamer
+                                ? 'bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C]'
+                                : 'bg-[#0A0A0C] hover:bg-zinc-800 text-white'
+                            }`}
+                          >
+                            {isFollowingStreamer ? (
+                              <>
+                                <UserCheck className="w-4 h-4" />
+                                <span>Following</span>
+                              </>
+                            ) : (
+                              <>
+                                <UserPlus className="w-4 h-4" />
+                                <span>{isFollowerStreamer ? 'Follow Back' : 'Follow'}</span>
+                              </>
+                            )}
+                          </button>
+
+                          {onStartDirectChat && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (!currentUserId) {
+                                  setStreamerModalOpen(false);
+                                  onRequireAuth();
+                                  return;
+                                }
+                                if (dmRestricted) {
+                                  setStreamerDmNotice(
+                                    `@${streamerProfile.handle} only accepts new DMs from Mutual Follows.`
+                                  );
+                                  return;
+                                }
+                                setStreamerModalOpen(false);
+                                onStartDirectChat({
+                                  uid: streamerProfile.uid,
+                                  displayName: streamerProfile.displayName,
+                                  handle: streamerProfile.handle,
+                                  avatarUrl: streamerProfile.avatarUrl,
+                                  favoriteGame: streamerProfile.favoriteGame,
+                                  dmPrivacy: streamerProfile.dmPrivacy || 'everyone',
+                                  searchable: true,
+                                  updatedAtMs: Date.now(),
+                                });
+                              }}
+                              className={`min-h-[44px] rounded-full text-sm font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                                dmRestricted
+                                  ? 'bg-zinc-100 text-zinc-500 hover:bg-zinc-200'
+                                  : 'bg-[#0A0A0C] text-white hover:bg-zinc-800'
+                              }`}
+                            >
+                              {dmRestricted ? (
+                                <Lock className="w-4 h-4" />
+                              ) : (
+                                <MessageCircle className="w-4 h-4" />
+                              )}
+                              <span>Message</span>
+                            </button>
+                          )}
+                        </div>
+
+                        {streamerDmNotice && (
+                          <p className="text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                            {streamerDmNotice}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Streamer's Posts */}
@@ -1240,11 +1490,18 @@ export function LiveView({
                                 </div>
                               </>
                             ) : (
-                              <div className="w-full h-full bg-zinc-100 p-2 flex items-center justify-center">
-                                <p className="text-[11px] font-medium text-[#0A0A0C] line-clamp-4">
-                                  {post.content}
-                                </p>
-                              </div>
+                              (() => {
+                                const tTheme = getThoughtTheme(post.thoughtBg);
+                                return (
+                                  <div
+                                    className={`w-full h-full ${tTheme.cardClass} ${tTheme.textClass} p-2 flex items-center justify-center`}
+                                  >
+                                    <p className="text-[11px] font-medium line-clamp-4">
+                                      {post.content}
+                                    </p>
+                                  </div>
+                                );
+                              })()
                             )}
                           </div>
                         );

@@ -4,6 +4,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -15,45 +16,59 @@ import {
 } from 'firebase/firestore';
 import {
   ArrowLeft,
+  Award,
   Bookmark,
   Copy,
+  CornerDownRight,
+  Crop,
   EyeOff,
   Film,
   Flag,
   Gamepad2,
   Heart,
   Image as ImageIcon,
+  Lock,
   MapPin,
   MessageCircle,
   MoreHorizontal,
   Play,
   Plus,
+  Radio,
+  Scissors,
   Search,
   Send,
-  Sparkles,
   Trash2,
   Type,
   Upload,
+  UserCheck,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { STARTER_POSTS } from '../data/starterData';
 import {
+  DmPrivacy,
   FeedPost,
   GamerDirectoryEntry,
+  LiveStream,
   PostComment,
   PostType,
   UserProfile,
   VALIDATION_LIMITS,
 } from '../types';
 import {
+  applyVideoTrimToUrl,
   getVideoPosterUrl,
   optimizeMediaDeliveryUrl,
   uploadToCloudinary,
 } from '../utils/cloudinary';
+import { canStartDirectMessage, followUser, unfollowUser } from '../utils/follows';
 import { formatCompactNumber, formatRelativeTime } from '../utils/media';
+import { getThoughtTheme, THOUGHT_THEMES } from '../utils/thoughtThemes';
 import { FeedVideoPlayer } from './FeedVideoPlayer';
+import { MediaEditorModal } from './MediaEditorModal';
 
 interface HomeFeedViewProps {
   currentUserId: string | null;
@@ -61,6 +76,7 @@ interface HomeFeedViewProps {
   onRequireAuth: () => void;
   onNavigateLive: () => void;
   onStartDirectChat?: (gamer: GamerDirectoryEntry) => void;
+  onOpenGlobalSearch?: () => void;
 }
 
 type FeedFilter = 'all' | PostType;
@@ -68,6 +84,7 @@ type FeedFilter = 'all' | PostType;
 const GAME_TAGS = [
   'Free Fire',
   'PUBG Mobile',
+  'DLS 27',
   'eFootball',
   'FC Mobile',
   'COD Mobile',
@@ -88,6 +105,7 @@ export function HomeFeedView({
   onRequireAuth,
   onNavigateLive,
   onStartDirectChat,
+  onOpenGlobalSearch,
 }: HomeFeedViewProps) {
   const [posts, setPosts] = useState<FeedPost[]>(STARTER_POSTS);
   const [optimisticPosts, setOptimisticPosts] = useState<FeedPost[]>([]);
@@ -100,8 +118,13 @@ export function HomeFeedView({
     }
   });
   const [filter, setFilter] = useState<FeedFilter>('all');
+  const [feedMode, setFeedMode] = useState<'forYou' | 'following'>('forYou');
   const [likedIds, setLikedIds] = useState<Set<string>>(new Set());
   const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
+  const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
+  const [followerIds, setFollowerIds] = useState<Set<string>>(new Set());
+  const [followBusyUid, setFollowBusyUid] = useState<string | null>(null);
+  const [liveStreams, setLiveStreams] = useState<LiveStream[]>([]);
   const [doubleTapHeartId, setDoubleTapHeartId] = useState<string | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [feedToast, setFeedToast] = useState<string | null>(null);
@@ -123,7 +146,9 @@ export function HomeFeedView({
     region?: string;
     experienceLevel?: string;
     playStyle?: string;
-    coverUrl?: string;
+    dmPrivacy?: DmPrivacy;
+    followerCount?: number;
+    followingCount?: number;
     isStarter?: boolean;
   } | null>(null);
 
@@ -132,14 +157,17 @@ export function HomeFeedView({
   const [deleteConfirmPost, setDeleteConfirmPost] = useState<FeedPost | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
 
-  // Composer state with secret background upload + instant preview
+  // Composer state with secret background upload + instant preview + media crop/trim
   const [postType, setPostType] = useState<PostType>('image');
   const [content, setContent] = useState('');
+  const [thoughtBg, setThoughtBg] = useState('obsidian');
   const [gameTag, setGameTag] = useState('Free Fire');
   const [mediaUrl, setMediaUrl] = useState('');
   const [localPreviewUrl, setLocalPreviewUrl] = useState('');
   const [selectedFileName, setSelectedFileName] = useState('');
   const [selectedFileSize, setSelectedFileSize] = useState(0);
+  const [editorMode, setEditorMode] = useState<'image' | 'video' | null>(null);
+  const [videoTrim, setVideoTrim] = useState<{ start: number; end: number } | null>(null);
   const [composerError, setComposerError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
@@ -150,8 +178,10 @@ export function HomeFeedView({
   const [activeCommentPost, setActiveCommentPost] = useState<FeedPost | null>(null);
   const [comments, setComments] = useState<PostComment[]>([]);
   const [commentText, setCommentText] = useState('');
+  const [replyToComment, setReplyToComment] = useState<PostComment | null>(null);
   const [submittingComment, setSubmittingComment] = useState(false);
   const [likeBusyId, setLikeBusyId] = useState<string | null>(null);
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
 
   const showToast = (message: string) => {
     setFeedToast(message);
@@ -205,6 +235,7 @@ export function HomeFeedView({
             authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
             type: (data.type as PostType) || 'thought',
             content: String(data.content || ''),
+            thoughtBg: data.thoughtBg ? String(data.thoughtBg) : undefined,
             mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
             mediaChunkCount: data.mediaChunkCount ? Number(data.mediaChunkCount) : undefined,
             mediaMimeType: data.mediaMimeType ? String(data.mediaMimeType) : undefined,
@@ -267,8 +298,95 @@ export function HomeFeedView({
     return unsubscribe;
   }, [currentUserId]);
 
+  // Subscribe to user's following & followers sets
+  useEffect(() => {
+    if (!currentUserId) {
+      setFollowingIds(new Set());
+      setFollowerIds(new Set());
+      return;
+    }
+
+    const unsubFollowing = onSnapshot(
+      query(
+        collection(db, 'users', currentUserId, 'following'),
+        where('userId', '==', currentUserId),
+        limit(200)
+      ),
+      (snapshot) => {
+        const next = new Set<string>();
+        snapshot.docs.forEach((d) => next.add(d.id));
+        setFollowingIds(next);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, `users/${currentUserId}/following`);
+      }
+    );
+
+    const unsubFollowers = onSnapshot(
+      query(
+        collection(db, 'users', currentUserId, 'followers'),
+        where('userId', '==', currentUserId),
+        limit(200)
+      ),
+      (snapshot) => {
+        const next = new Set<string>();
+        snapshot.docs.forEach((d) => next.add(d.id));
+        setFollowerIds(next);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, `users/${currentUserId}/followers`);
+      }
+    );
+
+    return () => {
+      unsubFollowing();
+      unsubFollowers();
+    };
+  }, [currentUserId]);
+
+  // Subscribe to public live streams for the Following Live strip
+  useEffect(() => {
+    const q = query(
+      collection(db, 'streams'),
+      where('visibility', '==', 'public'),
+      limit(20)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const active: LiveStream[] = snap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              hostId: String(data.hostId || ''),
+              hostName: String(data.hostName || 'Streamer'),
+              hostHandle: String(data.hostHandle || 'live'),
+              hostAvatar: data.hostAvatar ? String(data.hostAvatar) : undefined,
+              title: String(data.title || 'Live Match'),
+              gameTitle: String(data.gameTitle || 'Gaming'),
+              videoMode: (data.videoMode as LiveStream['videoMode']) || 'zego',
+              posterUrl: String(data.posterUrl || ''),
+              visibility: 'public' as const,
+              isLive: Boolean(data.isLive),
+              viewerCount: Number(data.viewerCount || 0),
+              startedAtMs:
+                data.startedAt && typeof data.startedAt.toMillis === 'function'
+                  ? data.startedAt.toMillis()
+                  : Date.now(),
+            };
+          })
+          .filter((s) => s.isLive && !s.id.startsWith('starter-stream-'));
+        setLiveStreams(active);
+      },
+      () => {}
+    );
+    return unsub;
+  }, []);
+
   // Subscribe to comments for active post drawer
   useEffect(() => {
+    setReplyToComment(null);
     if (!activeCommentPost || activeCommentPost.isStarter) {
       setComments([]);
       return;
@@ -277,7 +395,7 @@ export function HomeFeedView({
     const commentsQuery = query(
       collection(db, 'posts', activeCommentPost.id, 'comments'),
       orderBy('createdAt', 'asc'),
-      limit(60)
+      limit(80)
     );
 
     const unsubscribe = onSnapshot(
@@ -293,6 +411,11 @@ export function HomeFeedView({
             authorHandle: String(data.authorHandle || 'kodax'),
             authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
             text: String(data.text || ''),
+            parentCommentId: data.parentCommentId ? String(data.parentCommentId) : undefined,
+            replyToAuthorHandle: data.replyToAuthorHandle
+              ? String(data.replyToAuthorHandle)
+              : undefined,
+            replyToSnippet: data.replyToSnippet ? String(data.replyToSnippet) : undefined,
             createdAtMs:
               data.createdAt && typeof data.createdAt.toMillis === 'function'
                 ? data.createdAt.toMillis()
@@ -307,7 +430,7 @@ export function HomeFeedView({
     );
 
     return unsubscribe;
-  }, [activeCommentPost]);
+  }, [activeCommentPost?.id, activeCommentPost?.isStarter]);
 
   // Subscribe to searchable gamer directory when user search modal is open
   useEffect(() => {
@@ -333,6 +456,7 @@ export function HomeFeedView({
             handle: String(data.handle || 'kodax'),
             avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
             favoriteGame: data.favoriteGame ? String(data.favoriteGame) : undefined,
+            dmPrivacy: data.dmPrivacy === 'mutuals' ? 'mutuals' : 'everyone',
             searchable: true,
             updatedAtMs:
               data.updatedAt && typeof data.updatedAt.toMillis === 'function'
@@ -360,6 +484,36 @@ export function HomeFeedView({
     setMediaUrl('');
     setSelectedFileName('');
     setSelectedFileSize(0);
+    setVideoTrim(null);
+    setEditorMode(null);
+  };
+
+  const startSilentBackgroundUpload = (
+    file: File,
+    kind: 'image' | 'video',
+    previewUrlToUse?: string
+  ) => {
+    uploadSessionRef.current += 1;
+    const sessionId = uploadSessionRef.current;
+    const previewUrl = previewUrlToUse || URL.createObjectURL(file);
+    setLocalPreviewUrl(previewUrl);
+    setMediaUrl('');
+    setSelectedFileName(file.name);
+    setSelectedFileSize(file.size);
+
+    const silentPromise = uploadToCloudinary(file, {
+      folder: 'kodax/posts',
+      resourceType: kind,
+    }).then((res) => {
+      if (uploadSessionRef.current === sessionId) {
+        setMediaUrl(res.secureUrl);
+      }
+      return res.secureUrl;
+    });
+
+    // Attach catch so unhandled rejection never crashes while user is typing
+    silentPromise.catch(() => {});
+    uploadPromiseRef.current = silentPromise;
   };
 
   // Start uploading silently in the background immediately upon selecting gallery file.
@@ -388,25 +542,7 @@ export function HomeFeedView({
       return;
     }
 
-    const sessionId = uploadSessionRef.current;
-    const previewUrl = URL.createObjectURL(file);
-    setLocalPreviewUrl(previewUrl);
-    setSelectedFileName(file.name);
-    setSelectedFileSize(file.size);
-
-    const silentPromise = uploadToCloudinary(file, {
-      folder: 'kodax/posts',
-      resourceType: kind,
-    }).then((res) => {
-      if (uploadSessionRef.current === sessionId) {
-        setMediaUrl(res.secureUrl);
-      }
-      return res.secureUrl;
-    });
-
-    // Attach catch so unhandled rejection never crashes while user is typing
-    silentPromise.catch(() => {});
-    uploadPromiseRef.current = silentPromise;
+    startSilentBackgroundUpload(file, kind);
   };
 
   const handleCreatePost = (e: React.FormEvent) => {
@@ -442,6 +578,8 @@ export function HomeFeedView({
     const postRef = doc(collection(db, 'posts'));
     const draftId = postRef.id;
     const draftType = postType;
+    const draftThoughtBg = thoughtBg;
+    const draftTrim = videoTrim;
     const draftGameTag =
       gameTag.trim().slice(0, VALIDATION_LIMITS.GAME_TAG_MAX) || 'Gaming';
     const draftPreviewUrl = localPreviewUrl;
@@ -457,6 +595,7 @@ export function HomeFeedView({
           : undefined,
     };
 
+    const rawOptimisticMedia = draftPreviewUrl || draftDirectUrl || undefined;
     const optimisticEntry: FeedPost = {
       id: draftId,
       authorId: authorSnapshot.authorId,
@@ -465,7 +604,11 @@ export function HomeFeedView({
       authorAvatar: authorSnapshot.authorAvatar,
       type: draftType,
       content: trimmed,
-      mediaUrl: draftPreviewUrl || draftDirectUrl || undefined,
+      thoughtBg: draftType === 'thought' ? draftThoughtBg : undefined,
+      mediaUrl:
+        draftType === 'video' && rawOptimisticMedia && draftTrim
+          ? applyVideoTrimToUrl(rawOptimisticMedia, draftTrim.start, draftTrim.end)
+          : rawOptimisticMedia,
       gameTag: draftGameTag,
       visibility: 'public',
       likeCount: 0,
@@ -478,6 +621,7 @@ export function HomeFeedView({
     // Reset composer immediately without revoking blob preview yet
     clearMediaDraft(false);
     setContent('');
+    setThoughtBg('obsidian');
     setComposerError(null);
     setPostType('image');
     setComposerOpen(false);
@@ -491,6 +635,9 @@ export function HomeFeedView({
         }
         if ((draftType === 'image' || draftType === 'video') && !finalMediaUrl) {
           throw new Error('Unable to attach media.');
+        }
+        if (draftType === 'video' && draftTrim && finalMediaUrl) {
+          finalMediaUrl = applyVideoTrimToUrl(finalMediaUrl, draftTrim.start, draftTrim.end);
         }
 
         const batch = writeBatch(db);
@@ -507,6 +654,9 @@ export function HomeFeedView({
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         };
+        if (draftType === 'thought') {
+          payload.thoughtBg = draftThoughtBg;
+        }
         if (authorSnapshot.authorAvatar) {
           payload.authorAvatar = authorSnapshot.authorAvatar;
         }
@@ -650,6 +800,8 @@ export function HomeFeedView({
     const trimmed = commentText.trim();
     if (!trimmed || trimmed.length > VALIDATION_LIMITS.COMMENT_TEXT_MAX) return;
 
+    const targetReply = replyToComment;
+
     setSubmittingComment(true);
     const commentRef = doc(collection(db, 'posts', activeCommentPost.id, 'comments'));
     const postRef = doc(db, 'posts', activeCommentPost.id);
@@ -667,6 +819,19 @@ export function HomeFeedView({
       if (profile.avatarUrl && profile.avatarUrl.length <= VALIDATION_LIMITS.MEDIA_URL_MAX) {
         commentPayload.authorAvatar = profile.avatarUrl;
       }
+      if (targetReply) {
+        const rootParentId = targetReply.parentCommentId || targetReply.id;
+        if (/^[a-zA-Z0-9_\-]+$/.test(rootParentId)) {
+          commentPayload.parentCommentId = rootParentId;
+          commentPayload.replyToAuthorHandle = targetReply.authorHandle.slice(
+            0,
+            VALIDATION_LIMITS.HANDLE_MAX
+          );
+          if (targetReply.text.trim()) {
+            commentPayload.replyToSnippet = targetReply.text.trim().slice(0, 140);
+          }
+        }
+      }
       batch.set(commentRef, commentPayload);
       batch.update(postRef, {
         commentCount: activeCommentPost.commentCount + 1,
@@ -680,11 +845,25 @@ export function HomeFeedView({
         activeCommentPost.id,
         trimmed
       );
+      if (
+        targetReply &&
+        targetReply.authorId &&
+        targetReply.authorId !== currentUserId &&
+        targetReply.authorId !== activeCommentPost.authorId
+      ) {
+        sendPostNotification(
+          targetReply.authorId,
+          'comment',
+          activeCommentPost.id,
+          `Replied to you: ${trimmed}`
+        );
+      }
 
       setActiveCommentPost((prev) =>
         prev ? { ...prev, commentCount: prev.commentCount + 1 } : null
       );
       setCommentText('');
+      setReplyToComment(null);
     } catch (error) {
       handleFirestoreError(
         error,
@@ -760,6 +939,84 @@ export function HomeFeedView({
     showToast(toastMsg);
   };
 
+  const handleToggleFollow = async (target: {
+    uid: string;
+    displayName: string;
+    handle: string;
+    avatarUrl?: string;
+  }) => {
+    if (!currentUserId || !profile) {
+      onRequireAuth();
+      return;
+    }
+    if (!target.uid || target.uid === currentUserId || followBusyUid === target.uid) return;
+
+    const currentlyFollowing = followingIds.has(target.uid);
+    setFollowBusyUid(target.uid);
+    try {
+      if (currentlyFollowing) {
+        await unfollowUser(currentUserId, target.uid);
+        setCreatorTarget((curr) =>
+          curr && curr.uid === target.uid
+            ? { ...curr, followerCount: Math.max(0, (curr.followerCount || 1) - 1) }
+            : curr
+        );
+      } else {
+        await followUser(currentUserId, profile, target);
+        setCreatorTarget((curr) =>
+          curr && curr.uid === target.uid
+            ? { ...curr, followerCount: (curr.followerCount || 0) + 1 }
+            : curr
+        );
+      }
+    } finally {
+      setFollowBusyUid(null);
+    }
+  };
+
+  const handleDirectChatCheck = async (target: {
+    uid: string;
+    displayName: string;
+    handle: string;
+    avatarUrl?: string;
+    favoriteGame?: string;
+    dmPrivacy?: DmPrivacy;
+  }): Promise<boolean> => {
+    if (!currentUserId) {
+      onRequireAuth();
+      return false;
+    }
+    const isMutual = followingIds.has(target.uid) && followerIds.has(target.uid);
+    let privacy = target.dmPrivacy;
+    if (!privacy) {
+      try {
+        const snap = await getDoc(doc(db, 'users', target.uid));
+        if (snap.exists() && snap.data().dmPrivacy === 'mutuals') {
+          privacy = 'mutuals';
+        }
+      } catch {
+        // fallback
+      }
+    }
+
+    if (!canStartDirectMessage(privacy, isMutual)) {
+      showToast(`@${target.handle} only accepts new DMs from Mutual Follows.`);
+      return false;
+    }
+
+    onStartDirectChat?.({
+      uid: target.uid,
+      displayName: target.displayName,
+      handle: target.handle,
+      avatarUrl: target.avatarUrl,
+      favoriteGame: target.favoriteGame,
+      dmPrivacy: privacy || 'everyone',
+      searchable: true,
+      updatedAtMs: Date.now(),
+    });
+    return true;
+  };
+
   const handleOpenCreatorProfile = async (post: FeedPost) => {
     setCreatorTarget({
       uid: post.authorId,
@@ -772,26 +1029,42 @@ export function HomeFeedView({
 
     if (post.isStarter || !post.authorId) return;
     try {
-      const snap = await getDoc(doc(db, 'users', post.authorId));
-      if (snap.exists()) {
-        const d = snap.data();
-        setCreatorTarget((curr) =>
-          curr && curr.uid === post.authorId
-            ? {
-                ...curr,
-                displayName: String(d.displayName || curr.displayName),
-                handle: String(d.handle || curr.handle),
-                avatarUrl: d.avatarUrl ? String(d.avatarUrl) : curr.avatarUrl,
-                coverUrl: d.coverUrl ? String(d.coverUrl) : undefined,
-                bio: d.bio ? String(d.bio) : undefined,
-                favoriteGame: d.favoriteGame ? String(d.favoriteGame) : curr.favoriteGame,
-                region: d.region ? String(d.region) : undefined,
-                experienceLevel: d.experienceLevel ? String(d.experienceLevel) : undefined,
-                playStyle: d.playStyle ? String(d.playStyle) : undefined,
-              }
-            : curr
-        );
-      }
+      const [snap, followersSnap, followingSnap] = await Promise.all([
+        getDoc(doc(db, 'users', post.authorId)),
+        getDocs(
+          query(
+            collection(db, 'users', post.authorId, 'followers'),
+            where('userId', '==', post.authorId),
+            limit(200)
+          )
+        ),
+        getDocs(
+          query(
+            collection(db, 'users', post.authorId, 'following'),
+            where('userId', '==', post.authorId),
+            limit(200)
+          )
+        ),
+      ]);
+      const d = snap.exists() ? snap.data() : {};
+      setCreatorTarget((curr) =>
+        curr && curr.uid === post.authorId
+          ? {
+              ...curr,
+              displayName: String(d.displayName || curr.displayName),
+              handle: String(d.handle || curr.handle),
+              avatarUrl: d.avatarUrl ? String(d.avatarUrl) : curr.avatarUrl,
+              bio: d.bio ? String(d.bio) : undefined,
+              favoriteGame: d.favoriteGame ? String(d.favoriteGame) : curr.favoriteGame,
+              region: d.region ? String(d.region) : undefined,
+              experienceLevel: d.experienceLevel ? String(d.experienceLevel) : undefined,
+              playStyle: d.playStyle ? String(d.playStyle) : undefined,
+              dmPrivacy: d.dmPrivacy === 'mutuals' ? 'mutuals' : 'everyone',
+              followerCount: followersSnap.size,
+              followingCount: followingSnap.size,
+            }
+          : curr
+      );
     } catch {
       // keep post-derived creator preview if profile fetch fails
     }
@@ -815,8 +1088,17 @@ export function HomeFeedView({
     return list;
   })();
 
+  const followedLiveStreams = liveStreams.filter((s) => followingIds.has(s.hostId));
+
   const filteredPosts = combinedPosts
     .filter((p) => !hiddenPostIds.has(p.id))
+    .filter((p) =>
+      feedMode === 'following'
+        ? !p.isStarter &&
+          (followingIds.has(p.authorId) ||
+            (Boolean(currentUserId) && p.authorId === currentUserId))
+        : true
+    )
     .filter((p) => (filter === 'all' ? true : p.type === filter));
 
   const searchableUsers = (() => {
@@ -875,46 +1157,57 @@ export function HomeFeedView({
         )}
       </AnimatePresence>
 
-      {/* Instagram-style Single Feed Column (No Stories) */}
-      <div className="lg:col-span-7 max-w-[560px] w-full mx-auto space-y-4">
-        {/* Clean Filter Strip + Search Users + New Post Trigger */}
-        <div className="px-4 sm:px-0 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1 p-1 rounded-full glass-surface overflow-x-auto no-scrollbar">
-            {(
-              [
-                { id: 'all', label: 'All' },
-                { id: 'image', label: 'Photos' },
-                { id: 'video', label: 'Videos' },
-                { id: 'thought', label: 'Thoughts' },
-              ] as { id: FeedFilter; label: string }[]
-            ).map((tab) => {
-              const active = filter === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setFilter(tab.id)}
-                  className={`min-h-[40px] px-3.5 py-1.5 rounded-full text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-[#0A0A0C] text-white'
-                      : 'text-zinc-600 hover:text-[#0A0A0C]'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
+      {/* Instagram-style Single Feed Column */}
+      <div className="lg:col-span-7 max-w-[560px] w-full mx-auto space-y-3.5">
+        {/* For You / Following Primary Feed Switcher */}
+        <div className="px-4 sm:px-0 flex items-center justify-between gap-3">
+          <div className="grid grid-cols-2 p-1 rounded-full glass-surface flex-1 max-w-[260px]">
+            <button
+              type="button"
+              onClick={() => setFeedMode('forYou')}
+              className={`min-h-[38px] rounded-full text-sm font-bold transition-colors ${
+                feedMode === 'forYou'
+                  ? 'bg-[#0A0A0C] text-white shadow-sm'
+                  : 'text-zinc-600 hover:text-[#0A0A0C]'
+              }`}
+            >
+              For You
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!currentUserId) {
+                  onRequireAuth();
+                  return;
+                }
+                setFeedMode('following');
+              }}
+              className={`min-h-[38px] rounded-full text-sm font-bold transition-colors flex items-center justify-center gap-1.5 ${
+                feedMode === 'following'
+                  ? 'bg-[#0A0A0C] text-white shadow-sm'
+                  : 'text-zinc-600 hover:text-[#0A0A0C]'
+              }`}
+            >
+              <span>Following</span>
+              {followedLiveStreams.length > 0 && (
+                <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse" />
+              )}
+            </button>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => {
+                if (onOpenGlobalSearch) {
+                  onOpenGlobalSearch();
+                  return;
+                }
                 setSelectedSearchUser(null);
                 setSearchOpen(true);
               }}
-              aria-label="Search gamers"
-              title="Search gamers"
+              aria-label="Search Kodax"
+              title="Search Kodax"
               className="min-h-[44px] min-w-[44px] rounded-full glass-surface text-[#0A0A0C] flex items-center justify-center hover:bg-white transition-colors shadow-sm"
             >
               <Search className="w-[18px] h-[18px]" />
@@ -937,21 +1230,121 @@ export function HomeFeedView({
           </div>
         </div>
 
+        {/* Media Type Filter Strip */}
+        <div className="px-4 sm:px-0">
+          <div className="inline-flex items-center gap-1 p-1 rounded-full glass-surface overflow-x-auto no-scrollbar max-w-full">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'image', label: 'Photos' },
+                { id: 'video', label: 'Videos' },
+                { id: 'thought', label: 'Thoughts' },
+              ] as { id: FeedFilter; label: string }[]
+            ).map((tab) => {
+              const active = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilter(tab.id)}
+                  className={`min-h-[36px] px-3.5 py-1 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-[#0A0A0C] text-white'
+                      : 'text-zinc-600 hover:text-[#0A0A0C]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Live Now Strip for Followed Creators (visible on Following tab) */}
+        {feedMode === 'following' && followedLiveStreams.length > 0 && (
+          <div className="px-4 sm:px-0">
+            <div className="glass-surface rounded-2xl p-3 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-red-600">
+                <Radio className="w-3.5 h-3.5" />
+                <span>Following Live Now</span>
+              </div>
+              <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar pb-0.5">
+                {followedLiveStreams.map((stream) => (
+                  <button
+                    key={stream.id}
+                    type="button"
+                    onClick={onNavigateLive}
+                    className="flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-[#0A0A0C] text-white shrink-0 hover:bg-zinc-800 transition-colors text-left"
+                  >
+                    <div className="relative w-9 h-9 rounded-full bg-white text-[#0A0A0C] flex items-center justify-center text-xs font-bold overflow-hidden ring-2 ring-red-500">
+                      {stream.hostAvatar ? (
+                        <img
+                          src={stream.hostAvatar}
+                          alt={stream.hostName}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        stream.hostName.slice(0, 2).toUpperCase()
+                      )}
+                    </div>
+                    <div className="min-w-0 max-w-[140px]">
+                      <p className="text-xs font-bold truncate">@{stream.hostHandle}</p>
+                      <p className="text-[11px] text-zinc-400 truncate">{stream.gameTitle}</p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Instagram Feed Cards */}
         <div className="divide-y divide-black/5 sm:divide-y-0 sm:space-y-5">
           {filteredPosts.length === 0 ? (
-            <div className="mx-4 sm:mx-0 glass-surface rounded-3xl p-8 text-center space-y-2">
+            <div className="mx-4 sm:mx-0 glass-surface rounded-3xl p-8 text-center space-y-3">
               <p className="font-display text-lg font-bold text-[#0A0A0C]">
-                No posts in this feed yet
+                {feedMode === 'following'
+                  ? 'Your Following feed is empty'
+                  : 'No posts in this feed yet'}
               </p>
-              <p className="text-base text-zinc-500">
-                Share a photo, video clip, or gaming thought to populate the feed.
+              <p className="text-sm text-zinc-500 max-w-sm mx-auto">
+                {feedMode === 'following'
+                  ? 'Follow creators from the For You feed or search gamers to see their posts and live streams here.'
+                  : 'Share a photo, video clip, or gaming thought to populate the feed.'}
               </p>
+              {feedMode === 'following' && (
+                <div className="flex items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onOpenGlobalSearch) {
+                        onOpenGlobalSearch();
+                        return;
+                      }
+                      setSelectedSearchUser(null);
+                      setSearchOpen(true);
+                    }}
+                    className="min-h-[42px] px-5 rounded-full bg-[#0A0A0C] text-white text-sm font-bold hover:bg-zinc-800 transition-colors"
+                  >
+                    Find Gamers
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFeedMode('forYou')}
+                    className="min-h-[42px] px-5 rounded-full bg-zinc-100 text-[#0A0A0C] text-sm font-bold hover:bg-zinc-200 transition-colors"
+                  >
+                    Browse For You
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             filteredPosts.map((post) => {
               const isLiked = likedIds.has(post.id);
               const isSaved = savedIds.has(post.id);
+              const isFollowingAuthor = followingIds.has(post.authorId);
+              const isFollowerAuthor = followerIds.has(post.authorId);
               const displayLikes =
                 post.isStarter && isLiked ? post.likeCount + 1 : post.likeCount;
 
@@ -961,11 +1354,11 @@ export function HomeFeedView({
                   className="bg-white/85 backdrop-blur-xl sm:glass-surface sm:rounded-3xl overflow-hidden"
                 >
                   {/* IG Post Header */}
-                  <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+                  <div className="px-4 py-3.5 flex items-center justify-between gap-2">
                     <button
                       type="button"
                       onClick={() => void handleOpenCreatorProfile(post)}
-                      className="flex items-center gap-3 min-w-0 text-left group"
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left group"
                     >
                       <div className="w-10 h-10 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-sm font-bold shrink-0 overflow-hidden ring-1 ring-black/10">
                         {post.authorAvatar ? (
@@ -993,14 +1386,42 @@ export function HomeFeedView({
                       </div>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => setMenuPost(post)}
-                      aria-label="Post options"
-                      className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-full text-zinc-500 hover:text-[#0A0A0C] hover:bg-black/5 transition-colors shrink-0"
-                    >
-                      <MoreHorizontal className="w-5 h-5" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {post.authorId && post.authorId !== currentUserId && !post.isStarter && (
+                        <button
+                          type="button"
+                          disabled={followBusyUid === post.authorId}
+                          onClick={() =>
+                            void handleToggleFollow({
+                              uid: post.authorId,
+                              displayName: post.authorName,
+                              handle: post.authorHandle,
+                              avatarUrl: post.authorAvatar,
+                            })
+                          }
+                          className={`min-h-[32px] px-3 rounded-full text-xs font-bold transition-colors disabled:opacity-50 ${
+                            isFollowingAuthor
+                              ? 'bg-zinc-100 text-[#0A0A0C] hover:bg-zinc-200'
+                              : 'bg-[#0A0A0C] text-white hover:bg-zinc-800'
+                          }`}
+                        >
+                          {isFollowingAuthor
+                            ? 'Following'
+                            : isFollowerAuthor
+                              ? 'Follow Back'
+                              : 'Follow'}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => setMenuPost(post)}
+                        aria-label="Post options"
+                        className="min-h-[44px] min-w-[40px] -mr-2 flex items-center justify-center rounded-full text-zinc-500 hover:text-[#0A0A0C] hover:bg-black/5 transition-colors shrink-0"
+                      >
+                        <MoreHorizontal className="w-5 h-5" />
+                      </button>
+                    </div>
                   </div>
 
                   {/* IG Edge-to-Edge Media / Thought Canvas */}
@@ -1042,26 +1463,31 @@ export function HomeFeedView({
                       />
                     </div>
                   ) : (
-                    <div
-                      onDoubleClick={() => handleDoubleTap(post)}
-                      className="relative bg-gradient-to-br from-zinc-50 via-white to-zinc-100 border-y border-black/5 px-6 py-10 cursor-pointer select-none"
-                    >
-                      <p className="font-display text-xl sm:text-2xl font-semibold leading-snug text-[#0A0A0C] whitespace-pre-wrap">
-                        {post.content}
-                      </p>
-                      <AnimatePresence>
-                        {doubleTapHeartId === post.id && (
-                          <motion.div
-                            initial={{ scale: 0.4, opacity: 0 }}
-                            animate={{ scale: 1.1, opacity: 1 }}
-                            exit={{ scale: 1.3, opacity: 0 }}
-                            className="absolute inset-0 flex items-center justify-center pointer-events-none"
-                          >
-                            <Heart className="w-16 h-16 text-[#0A0A0C]" fill="currentColor" />
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
-                    </div>
+                    (() => {
+                      const tTheme = getThoughtTheme(post.thoughtBg);
+                      return (
+                        <div
+                          onDoubleClick={() => handleDoubleTap(post)}
+                          className={`relative ${tTheme.cardClass} ${tTheme.textClass} px-6 py-11 cursor-pointer select-none`}
+                        >
+                          <p className="font-display text-xl sm:text-2xl font-semibold leading-snug whitespace-pre-wrap">
+                            {post.content}
+                          </p>
+                          <AnimatePresence>
+                            {doubleTapHeartId === post.id && (
+                              <motion.div
+                                initial={{ scale: 0.4, opacity: 0 }}
+                                animate={{ scale: 1.1, opacity: 1 }}
+                                exit={{ scale: 1.3, opacity: 0 }}
+                                className="absolute inset-0 flex items-center justify-center pointer-events-none"
+                              >
+                                <Heart className="w-16 h-16 text-white drop-shadow-lg" fill="currentColor" />
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                      );
+                    })()
                   )}
 
                   {/* IG Action Row with Counts Beside Icons */}
@@ -1285,24 +1711,65 @@ export function HomeFeedView({
 
                 {/* Caption / Thought Area */}
                 <div>
-                  <textarea
-                    rows={5}
-                    value={content}
-                    onChange={(e) => setContent(e.target.value)}
-                    maxLength={VALIDATION_LIMITS.POST_CONTENT_MAX}
-                    placeholder={
-                      postType === 'thought'
-                        ? 'Share your gaming thoughts, loadout tips, or match calls...'
-                        : 'Write a caption for your clip or screenshot...'
-                    }
-                    className="w-full rounded-2xl bg-zinc-50 border border-black/10 p-4 text-base text-[#0A0A0C] placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
-                  />
-                  <div className="mt-1 text-right text-xs font-mono-nums text-zinc-500">
-                    {content.length}/{VALIDATION_LIMITS.POST_CONTENT_MAX}
-                  </div>
+                  {postType === 'thought' ? (
+                    <div className="space-y-3">
+                      <div
+                        className={`rounded-3xl p-5 transition-colors ${getThoughtTheme(thoughtBg).cardClass} ${getThoughtTheme(thoughtBg).textClass}`}
+                      >
+                        <textarea
+                          rows={4}
+                          value={content}
+                          onChange={(e) => setContent(e.target.value)}
+                          maxLength={VALIDATION_LIMITS.POST_CONTENT_MAX}
+                          placeholder="Share your gaming thoughts, loadout tips, or match calls..."
+                          className="w-full bg-transparent font-display text-xl font-semibold text-white placeholder:text-white/50 focus:outline-none resize-none"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar py-1">
+                          {THOUGHT_THEMES.map((theme) => {
+                            const active = thoughtBg === theme.id;
+                            return (
+                              <button
+                                key={theme.id}
+                                type="button"
+                                onClick={() => setThoughtBg(theme.id)}
+                                aria-label={`Background ${theme.label}`}
+                                title={theme.label}
+                                style={{ backgroundColor: theme.swatchHex }}
+                                className={`w-9 h-9 rounded-full shrink-0 transition-transform border-2 ${
+                                  active
+                                    ? 'border-[#0A0A0C] ring-2 ring-[#0A0A0C] ring-offset-2 scale-105'
+                                    : 'border-black/15 hover:scale-105'
+                                }`}
+                              />
+                            );
+                          })}
+                        </div>
+                        <span className="text-xs font-mono-nums text-zinc-500 shrink-0">
+                          {content.length}/{VALIDATION_LIMITS.POST_CONTENT_MAX}
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <textarea
+                        rows={4}
+                        value={content}
+                        onChange={(e) => setContent(e.target.value)}
+                        maxLength={VALIDATION_LIMITS.POST_CONTENT_MAX}
+                        placeholder="Write a caption for your clip or screenshot..."
+                        className="w-full rounded-2xl bg-zinc-50 border border-black/10 p-4 text-base text-[#0A0A0C] placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                      />
+                      <div className="mt-1 text-right text-xs font-mono-nums text-zinc-500">
+                        {content.length}/{VALIDATION_LIMITS.POST_CONTENT_MAX}
+                      </div>
+                    </>
+                  )}
                 </div>
 
-                {/* Photo Picker (no upload progress shown) */}
+                {/* Photo Picker + Crop Tool (no upload progress shown) */}
                 {postType === 'image' && (
                   <div className="space-y-3">
                     <input
@@ -1315,7 +1782,7 @@ export function HomeFeedView({
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      className="w-full min-h-[124px] rounded-2xl border-2 border-dashed border-black/15 bg-zinc-50 hover:bg-zinc-100 flex flex-col items-center justify-center gap-2 text-[#0A0A0C] transition-colors p-4"
+                      className="w-full min-h-[116px] rounded-2xl border-2 border-dashed border-black/15 bg-zinc-50 hover:bg-zinc-100 flex flex-col items-center justify-center gap-2 text-[#0A0A0C] transition-colors p-4"
                     >
                       <Upload className="w-6 h-6" />
                       <span className="text-base font-semibold">
@@ -1333,14 +1800,24 @@ export function HomeFeedView({
                           alt="Preview"
                           className="w-full max-h-[380px] object-contain mx-auto"
                         />
-                        <button
-                          type="button"
-                          onClick={() => clearMediaDraft(true)}
-                          aria-label="Remove image"
-                          className="absolute top-3 right-3 w-10 h-10 rounded-full bg-black/80 text-white flex items-center justify-center"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
+                        <div className="absolute top-3 right-3 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditorMode('image')}
+                            className="min-h-[38px] px-3.5 rounded-full bg-black/80 hover:bg-black text-white text-xs font-bold flex items-center gap-1.5 backdrop-blur-md"
+                          >
+                            <Crop className="w-3.5 h-3.5" />
+                            <span>Crop</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => clearMediaDraft(true)}
+                            aria-label="Remove image"
+                            className="w-9 h-9 rounded-full bg-black/80 hover:bg-black text-white flex items-center justify-center"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -1357,7 +1834,7 @@ export function HomeFeedView({
                   </div>
                 )}
 
-                {/* Video Picker (no upload progress shown) */}
+                {/* Video Picker + Trim Tool (no upload progress shown) */}
                 {postType === 'video' && (
                   <div className="space-y-3">
                     <input
@@ -1370,7 +1847,7 @@ export function HomeFeedView({
                     <button
                       type="button"
                       onClick={() => videoInputRef.current?.click()}
-                      className="w-full min-h-[130px] rounded-2xl border-2 border-dashed border-black/15 bg-zinc-50 hover:bg-zinc-100 flex flex-col items-center justify-center gap-2 text-[#0A0A0C] transition-colors p-4"
+                      className="w-full min-h-[120px] rounded-2xl border-2 border-dashed border-black/15 bg-zinc-50 hover:bg-zinc-100 flex flex-col items-center justify-center gap-2 text-[#0A0A0C] transition-colors p-4"
                     >
                       <Film className="w-6 h-6" />
                       <span className="text-base font-semibold">
@@ -1384,19 +1861,41 @@ export function HomeFeedView({
                     {(localPreviewUrl || mediaUrl) && (
                       <div className="relative rounded-2xl overflow-hidden bg-black border border-black/10">
                         <video
-                          src={localPreviewUrl || mediaUrl}
+                          src={
+                            videoTrim
+                              ? applyVideoTrimToUrl(
+                                  localPreviewUrl || mediaUrl,
+                                  videoTrim.start,
+                                  videoTrim.end
+                                )
+                              : localPreviewUrl || mediaUrl
+                          }
                           controls
                           playsInline
                           className="w-full max-h-[380px] object-contain"
                         />
-                        <button
-                          type="button"
-                          onClick={() => clearMediaDraft(true)}
-                          aria-label="Remove video"
-                          className="absolute top-3 right-3 w-10 h-10 rounded-full bg-black/80 text-white flex items-center justify-center"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
+                        <div className="absolute top-3 right-3 flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setEditorMode('video')}
+                            className="min-h-[38px] px-3.5 rounded-full bg-black/80 hover:bg-black text-white text-xs font-bold flex items-center gap-1.5 backdrop-blur-md"
+                          >
+                            <Scissors className="w-3.5 h-3.5" />
+                            <span>
+                              {videoTrim
+                                ? `Trim (${videoTrim.start.toFixed(0)}s–${videoTrim.end.toFixed(0)}s)`
+                                : 'Trim'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => clearMediaDraft(true)}
+                            aria-label="Remove video"
+                            className="w-9 h-9 rounded-full bg-black/80 hover:bg-black text-white flex items-center justify-center"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
                         {selectedFileName && (
                           <div className="px-4 py-2.5 bg-zinc-950 text-zinc-200 text-xs flex items-center justify-between gap-3">
                             <span className="truncate">{selectedFileName}</span>
@@ -1481,18 +1980,12 @@ export function HomeFeedView({
                   onClick={() => {
                     const target = menuPost;
                     setMenuPost(null);
-                    if (!currentUserId) {
-                      onRequireAuth();
-                      return;
-                    }
-                    onStartDirectChat?.({
+                    void handleDirectChatCheck({
                       uid: target.authorId,
                       displayName: target.authorName,
                       handle: target.authorHandle,
                       avatarUrl: target.authorAvatar,
                       favoriteGame: target.gameTag,
-                      searchable: true,
-                      updatedAtMs: Date.now(),
                     });
                   }}
                   className="w-full min-h-[48px] px-4 rounded-2xl flex items-center gap-3 text-left text-sm font-semibold text-[#0A0A0C] hover:bg-zinc-100 transition-colors"
@@ -1626,28 +2119,19 @@ export function HomeFeedView({
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="w-full sm:max-w-md max-h-[86dvh] flex flex-col bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl"
             >
-              <div className="relative h-28 bg-zinc-900 shrink-0">
-                {creatorTarget.coverUrl && (
-                  <img
-                    src={creatorTarget.coverUrl}
-                    alt={creatorTarget.displayName}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
-                )}
-                <div className="absolute inset-0 bg-gradient-to-t from-black/50 to-transparent" />
+              <div className="flex items-center justify-end px-4 pt-3 shrink-0">
                 <button
                   type="button"
                   onClick={() => setCreatorTarget(null)}
                   aria-label="Close creator profile"
-                  className="absolute top-3 right-3 w-10 h-10 rounded-full bg-black/55 backdrop-blur-md text-white flex items-center justify-center hover:bg-black/75"
+                  className="w-10 h-10 rounded-full bg-zinc-100 text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 transition-colors"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
 
               <div className="flex-1 overflow-y-auto px-5 pb-6 no-scrollbar">
-                <div className="-mt-10 relative flex flex-col items-center text-center space-y-2.5">
+                <div className="relative flex flex-col items-center text-center space-y-2.5 pt-1">
                   <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white flex items-center justify-center text-xl font-display font-bold overflow-hidden shadow-md">
                     {creatorTarget.avatarUrl ? (
                       <img
@@ -1662,11 +2146,37 @@ export function HomeFeedView({
                   </div>
 
                   <div>
-                    <h2 className="font-display text-xl font-bold text-[#0A0A0C]">
-                      {creatorTarget.displayName}
-                    </h2>
+                    <div className="flex items-center justify-center gap-1.5">
+                      <h2 className="font-display text-xl font-bold text-[#0A0A0C]">
+                        {creatorTarget.displayName}
+                      </h2>
+                      {followingIds.has(creatorTarget.uid) &&
+                        followerIds.has(creatorTarget.uid) && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                            Mutual
+                          </span>
+                        )}
+                    </div>
                     <p className="text-sm text-zinc-500">@{creatorTarget.handle}</p>
                   </div>
+
+                  {!creatorTarget.isStarter &&
+                    typeof creatorTarget.followerCount === 'number' && (
+                      <div className="flex items-center justify-center gap-5 text-xs font-semibold text-zinc-600">
+                        <span>
+                          <strong className="text-[#0A0A0C] font-mono-nums">
+                            {formatCompactNumber(creatorTarget.followerCount)}
+                          </strong>{' '}
+                          Followers
+                        </span>
+                        <span>
+                          <strong className="text-[#0A0A0C] font-mono-nums">
+                            {formatCompactNumber(creatorTarget.followingCount || 0)}
+                          </strong>{' '}
+                          Following
+                        </span>
+                      </div>
+                    )}
 
                   {creatorTarget.bio && (
                     <p className="text-sm text-zinc-700 leading-relaxed max-w-sm">
@@ -1683,7 +2193,7 @@ export function HomeFeedView({
                     )}
                     {creatorTarget.experienceLevel && (
                       <span className="inline-flex items-center gap-1 px-3 py-1 rounded-full bg-zinc-100 text-xs font-semibold text-[#0A0A0C]">
-                        <Sparkles className="w-3.5 h-3.5" />
+                        <Award className="w-3.5 h-3.5" />
                         {creatorTarget.experienceLevel}
                       </span>
                     )}
@@ -1697,32 +2207,72 @@ export function HomeFeedView({
 
                   {!creatorTarget.isStarter &&
                     creatorTarget.uid &&
-                    creatorTarget.uid !== currentUserId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const target = creatorTarget;
-                          setCreatorTarget(null);
-                          if (!currentUserId) {
-                            onRequireAuth();
-                            return;
-                          }
-                          onStartDirectChat?.({
-                            uid: target.uid,
-                            displayName: target.displayName,
-                            handle: target.handle,
-                            avatarUrl: target.avatarUrl,
-                            favoriteGame: target.favoriteGame,
-                            searchable: true,
-                            updatedAtMs: Date.now(),
-                          });
-                        }}
-                        className="w-full min-h-[46px] mt-1 rounded-full bg-[#0A0A0C] text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-zinc-800 transition-colors"
-                      >
-                        <MessageCircle className="w-4 h-4" />
-                        <span>Message</span>
-                      </button>
-                    )}
+                    creatorTarget.uid !== currentUserId && (() => {
+                      const isFollowingCreator = followingIds.has(creatorTarget.uid);
+                      const isFollowerCreator = followerIds.has(creatorTarget.uid);
+                      const isMutual = isFollowingCreator && isFollowerCreator;
+                      const dmRestricted = !canStartDirectMessage(
+                        creatorTarget.dmPrivacy,
+                        isMutual
+                      );
+
+                      return (
+                        <div className="w-full space-y-2 pt-1">
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={followBusyUid === creatorTarget.uid}
+                              onClick={() => void handleToggleFollow(creatorTarget)}
+                              className={`min-h-[44px] rounded-full text-sm font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 ${
+                                isFollowingCreator
+                                  ? 'bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C]'
+                                  : 'bg-[#0A0A0C] hover:bg-zinc-800 text-white'
+                              }`}
+                            >
+                              {isFollowingCreator ? (
+                                <>
+                                  <UserCheck className="w-4 h-4" />
+                                  <span>Following</span>
+                                </>
+                              ) : (
+                                <>
+                                  <UserPlus className="w-4 h-4" />
+                                  <span>{isFollowerCreator ? 'Follow Back' : 'Follow'}</span>
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void handleDirectChatCheck(creatorTarget).then((ok) => {
+                                  if (ok) setCreatorTarget(null);
+                                });
+                              }}
+                              className={`min-h-[44px] rounded-full text-sm font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                                dmRestricted
+                                  ? 'bg-zinc-100 text-zinc-500 hover:bg-zinc-200'
+                                  : 'bg-[#0A0A0C] text-white hover:bg-zinc-800'
+                              }`}
+                            >
+                              {dmRestricted ? (
+                                <Lock className="w-4 h-4" />
+                              ) : (
+                                <MessageCircle className="w-4 h-4" />
+                              )}
+                              <span>Message</span>
+                            </button>
+                          </div>
+
+                          {dmRestricted && (
+                            <p className="text-[11px] text-zinc-500 flex items-center justify-center gap-1">
+                              <Users className="w-3 h-3" />
+                              <span>Mutual follows required to DM @{creatorTarget.handle}</span>
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
                 </div>
 
                 <div className="space-y-2.5 pt-5 mt-5 border-t border-black/10">
@@ -1777,11 +2327,18 @@ export function HomeFeedView({
                                 </div>
                               </>
                             ) : (
-                              <div className="w-full h-full bg-zinc-100 p-2 flex items-center justify-center">
-                                <p className="text-[11px] font-medium text-[#0A0A0C] line-clamp-4">
-                                  {post.content}
-                                </p>
-                              </div>
+                              (() => {
+                                const tTheme = getThoughtTheme(post.thoughtBg);
+                                return (
+                                  <div
+                                    className={`w-full h-full ${tTheme.cardClass} ${tTheme.textClass} p-2 flex items-center justify-center`}
+                                  >
+                                    <p className="text-[11px] font-medium line-clamp-4">
+                                      {post.content}
+                                    </p>
+                                  </div>
+                                );
+                              })()
                             )}
                           </div>
                         );
@@ -1795,112 +2352,240 @@ export function HomeFeedView({
         )}
       </AnimatePresence>
 
-      {/* Comments Bottom Sheet */}
+      {/* Full-Page Comments View */}
       <AnimatePresence>
         {activeCommentPost && (
           <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+            initial={{ opacity: 0, y: 24 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 24 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden"
           >
-            <motion.div
-              initial={{ y: 48, opacity: 0 }}
-              animate={{ y: 0, opacity: 1 }}
-              exit={{ y: 48, opacity: 0 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-              className="w-full sm:max-w-lg max-h-[82dvh] flex flex-col bg-white/95 backdrop-blur-2xl border border-black/10 rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl"
-            >
-              <div className="w-10 h-1.5 bg-zinc-300 rounded-full mx-auto mb-3 sm:hidden" />
-              <div className="flex items-center justify-between pb-3 border-b border-black/5">
-                <div>
-                  <h2 className="font-display text-lg font-bold text-[#0A0A0C]">
-                    Comments
-                  </h2>
-                  <p className="text-sm text-zinc-500">
-                    @{activeCommentPost.authorHandle} · {activeCommentPost.gameTag}
-                  </p>
-                </div>
+            {/* Sticky Full-Page Header */}
+            <div className="h-14 px-4 border-b border-black/10 bg-white/95 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
                 <button
                   type="button"
                   onClick={() => setActiveCommentPost(null)}
-                  aria-label="Close comments"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-black/5 text-zinc-600"
+                  aria-label="Back from comments"
+                  className="min-h-[44px] min-w-[44px] -ml-2 flex items-center justify-center rounded-full hover:bg-black/5 text-[#0A0A0C] shrink-0"
                 >
-                  <X className="w-5 h-5" />
+                  <ArrowLeft className="w-5 h-5" />
                 </button>
+                <div className="min-w-0">
+                  <h2 className="font-display text-lg font-bold text-[#0A0A0C] truncate">
+                    Comments
+                  </h2>
+                  <p className="text-xs text-zinc-500 truncate">
+                    @{activeCommentPost.authorHandle} · {activeCommentPost.gameTag}
+                  </p>
+                </div>
               </div>
 
-              <div className="flex-1 overflow-y-auto py-4 space-y-3.5 no-scrollbar">
+              <span className="text-xs font-bold text-zinc-500 font-mono-nums shrink-0">
+                {formatCompactNumber(activeCommentPost.commentCount)}
+              </span>
+            </div>
+
+            {/* Post Summary Strip */}
+            <div className="px-4 py-3 bg-zinc-50 border-b border-black/5 shrink-0">
+              <div className="max-w-2xl mx-auto">
+                <p className="text-sm text-[#0A0A0C] line-clamp-2 leading-snug">
+                  <span className="font-bold mr-1.5">@{activeCommentPost.authorHandle}</span>
+                  <span>{activeCommentPost.content}</span>
+                </p>
+              </div>
+            </div>
+
+            {/* Full-Height Scrollable Comments Thread */}
+            <div className="flex-1 overflow-y-auto px-4 py-4 no-scrollbar">
+              <div className="max-w-2xl mx-auto space-y-4">
                 {activeCommentPost.isStarter ? (
-                  <p className="text-sm text-zinc-500 text-center py-6">
+                  <p className="text-sm text-zinc-500 text-center py-10">
                     Sign in and share your first post to start live comment threads.
                   </p>
                 ) : comments.length === 0 ? (
-                  <p className="text-sm text-zinc-500 text-center py-6">
+                  <p className="text-sm text-zinc-500 text-center py-10">
                     No comments yet. Be the first gamer to reply.
                   </p>
                 ) : (
-                  comments.map((comment) => (
-                    <div key={comment.id} className="flex items-start gap-3">
-                      <div className="w-9 h-9 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
-                        {comment.authorAvatar ? (
-                          <img
-                            src={comment.authorAvatar}
-                            alt={comment.authorName}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          comment.authorName.slice(0, 2).toUpperCase()
-                        )}
-                      </div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-1.5 text-sm">
-                          <span className="font-bold text-[#0A0A0C] truncate">
-                            {comment.authorHandle}
-                          </span>
-                          <span className="text-zinc-400">·</span>
-                          <span className="text-zinc-500 font-mono-nums text-xs">
-                            {formatRelativeTime(comment.createdAtMs)}
-                          </span>
+                  (() => {
+                    const commentIdSet = new Set(comments.map((c) => c.id));
+                    const repliesByParent = new Map<string, PostComment[]>();
+                    const topLevel: PostComment[] = [];
+
+                    comments.forEach((c) => {
+                      if (c.parentCommentId && commentIdSet.has(c.parentCommentId)) {
+                        const existing = repliesByParent.get(c.parentCommentId) || [];
+                        existing.push(c);
+                        repliesByParent.set(c.parentCommentId, existing);
+                      } else {
+                        topLevel.push(c);
+                      }
+                    });
+
+                    const triggerReply = (target: PostComment) => {
+                      if (!currentUserId) {
+                        onRequireAuth();
+                        return;
+                      }
+                      setReplyToComment(target);
+                      window.setTimeout(() => {
+                        commentInputRef.current?.focus();
+                      }, 40);
+                    };
+
+                    const renderCommentRow = (comment: PostComment, isReply = false) => (
+                      <div key={comment.id} className="flex items-start gap-2.5">
+                        <div
+                          className={`${
+                            isReply ? 'w-8 h-8' : 'w-10 h-10'
+                          } rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden`}
+                        >
+                          {comment.authorAvatar ? (
+                            <img
+                              src={comment.authorAvatar}
+                              alt={comment.authorName}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            comment.authorName.slice(0, 2).toUpperCase()
+                          )}
                         </div>
-                        <p className="text-[15px] text-[#0A0A0C] mt-0.5 break-words">
-                          {comment.text}
-                        </p>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-1.5 text-sm">
+                            <span className="font-bold text-[#0A0A0C] truncate">
+                              @{comment.authorHandle}
+                            </span>
+                            <span className="text-zinc-400">·</span>
+                            <span className="text-zinc-500 font-mono-nums text-xs shrink-0">
+                              {formatRelativeTime(comment.createdAtMs)}
+                            </span>
+                          </div>
+                          {comment.replyToAuthorHandle && (
+                            <p className="text-xs text-zinc-500 mt-0.5 flex items-center gap-1">
+                              <CornerDownRight className="w-3 h-3 shrink-0" />
+                              <span className="truncate">
+                                Replying to @{comment.replyToAuthorHandle}
+                              </span>
+                            </p>
+                          )}
+                          <p className="text-[15px] text-[#0A0A0C] mt-0.5 leading-snug break-words">
+                            {comment.text}
+                          </p>
+                          <div className="mt-1 flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => triggerReply(comment)}
+                              className="text-xs font-semibold text-zinc-500 hover:text-[#0A0A0C] py-0.5 transition-colors"
+                            >
+                              Reply
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+
+                    return topLevel.map((comment) => {
+                      const nestedReplies = repliesByParent.get(comment.id) || [];
+                      return (
+                        <div key={comment.id} className="space-y-3">
+                          {renderCommentRow(comment, false)}
+                          {nestedReplies.length > 0 && (
+                            <div className="ml-11 pl-3 border-l-2 border-zinc-200 space-y-3">
+                              {nestedReplies.map((reply) => renderCommentRow(reply, true))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    });
+                  })()
                 )}
               </div>
+            </div>
 
-              {!activeCommentPost.isStarter && (
-                <form
-                  onSubmit={handleAddComment}
-                  className="pt-3 border-t border-black/5 flex items-center gap-2"
-                >
-                  <input
-                    type="text"
-                    value={commentText}
-                    onChange={(e) => setCommentText(e.target.value)}
-                    maxLength={VALIDATION_LIMITS.COMMENT_TEXT_MAX}
-                    placeholder={
-                      currentUserId ? 'Add a comment...' : 'Sign in to comment'
-                    }
-                    className="flex-1 min-h-[46px] rounded-full bg-zinc-100 px-4 text-base text-[#0A0A0C] placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
-                  />
-                  <button
-                    type="submit"
-                    disabled={submittingComment || !commentText.trim()}
-                    aria-label="Send comment"
-                    className="min-h-[46px] min-w-[46px] rounded-full bg-[#0A0A0C] text-white flex items-center justify-center hover:bg-zinc-800 disabled:opacity-40 transition-colors"
-                  >
-                    <Send className="w-4 h-4" />
-                  </button>
-                </form>
-              )}
-            </motion.div>
+            {/* Sticky Bottom Comment Input */}
+            {!activeCommentPost.isStarter && (
+              <form
+                onSubmit={handleAddComment}
+                className="px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-black/10 bg-white shrink-0"
+              >
+                <div className="max-w-2xl mx-auto space-y-2">
+                  {replyToComment && (
+                    <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-zinc-100 text-xs">
+                      <div className="min-w-0 flex items-center gap-1.5 text-zinc-700">
+                        <CornerDownRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                        <span className="font-semibold text-[#0A0A0C] shrink-0">
+                          Replying to @{replyToComment.authorHandle}
+                        </span>
+                        <span className="text-zinc-500 truncate">{replyToComment.text}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setReplyToComment(null)}
+                        aria-label="Cancel reply"
+                        className="w-6 h-6 rounded-full hover:bg-black/10 flex items-center justify-center text-zinc-600 shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={commentInputRef}
+                      type="text"
+                      value={commentText}
+                      onChange={(e) => setCommentText(e.target.value)}
+                      maxLength={VALIDATION_LIMITS.COMMENT_TEXT_MAX}
+                      placeholder={
+                        !currentUserId
+                          ? 'Sign in to comment'
+                          : replyToComment
+                            ? `Reply to @${replyToComment.authorHandle}...`
+                            : 'Add a comment...'
+                      }
+                      className="flex-1 min-h-[46px] rounded-full bg-zinc-100 px-4 text-base text-[#0A0A0C] placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={submittingComment || !commentText.trim()}
+                      aria-label="Send comment"
+                      className="min-h-[46px] min-w-[46px] rounded-full bg-[#0A0A0C] text-white flex items-center justify-center hover:bg-zinc-800 disabled:opacity-40 transition-colors shrink-0"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              </form>
+            )}
           </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Media Crop & Video Trim Editor */}
+      <AnimatePresence>
+        {editorMode && (localPreviewUrl || mediaUrl) && (
+          <MediaEditorModal
+            mode={editorMode}
+            sourceUrl={localPreviewUrl || mediaUrl}
+            fileName={selectedFileName || 'kodax-media'}
+            initialTrimStart={videoTrim?.start || 0}
+            initialTrimEnd={videoTrim?.end || 0}
+            onClose={() => setEditorMode(null)}
+            onApplyImage={({ file, previewUrl }) => {
+              if (localPreviewUrl && localPreviewUrl.startsWith('blob:')) {
+                URL.revokeObjectURL(localPreviewUrl);
+              }
+              setEditorMode(null);
+              startSilentBackgroundUpload(file, 'image', previewUrl);
+            }}
+            onApplyVideoTrim={({ startTime, endTime }) => {
+              setVideoTrim({ start: startTime, end: endTime });
+              setEditorMode(null);
+            }}
+          />
         )}
       </AnimatePresence>
 
@@ -1966,9 +2651,17 @@ export function HomeFeedView({
                     </div>
 
                     <div>
-                      <h3 className="font-display text-xl font-bold text-[#0A0A0C]">
-                        {selectedSearchUser.displayName}
-                      </h3>
+                      <div className="flex items-center justify-center gap-1.5">
+                        <h3 className="font-display text-xl font-bold text-[#0A0A0C]">
+                          {selectedSearchUser.displayName}
+                        </h3>
+                        {followingIds.has(selectedSearchUser.uid) &&
+                          followerIds.has(selectedSearchUser.uid) && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                              Mutual
+                            </span>
+                          )}
+                      </div>
                       <p className="text-sm text-zinc-500">@{selectedSearchUser.handle}</p>
                     </div>
 
@@ -1979,24 +2672,70 @@ export function HomeFeedView({
                       </div>
                     )}
 
-                    {selectedSearchUser.uid !== currentUserId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!currentUserId) {
-                            setSearchOpen(false);
-                            onRequireAuth();
-                            return;
-                          }
-                          setSearchOpen(false);
-                          onStartDirectChat?.(selectedSearchUser);
-                        }}
-                        className="w-full min-h-[46px] rounded-full bg-[#0A0A0C] text-white text-sm font-bold flex items-center justify-center gap-2 hover:bg-zinc-800 transition-colors"
-                      >
-                        <MessageCircle className="w-4 h-4" />
-                        <span>Message</span>
-                      </button>
-                    )}
+                    {selectedSearchUser.uid !== currentUserId && (() => {
+                      const isFollowingGamer = followingIds.has(selectedSearchUser.uid);
+                      const isFollowerGamer = followerIds.has(selectedSearchUser.uid);
+                      const isMutual = isFollowingGamer && isFollowerGamer;
+                      const dmRestricted = !canStartDirectMessage(
+                        selectedSearchUser.dmPrivacy,
+                        isMutual
+                      );
+
+                      return (
+                        <div className="w-full space-y-2">
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={followBusyUid === selectedSearchUser.uid}
+                              onClick={() => void handleToggleFollow(selectedSearchUser)}
+                              className={`min-h-[44px] rounded-full text-sm font-bold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 ${
+                                isFollowingGamer
+                                  ? 'bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C]'
+                                  : 'bg-[#0A0A0C] hover:bg-zinc-800 text-white'
+                              }`}
+                            >
+                              {isFollowingGamer ? (
+                                <>
+                                  <UserCheck className="w-4 h-4" />
+                                  <span>Following</span>
+                                </>
+                              ) : (
+                                <>
+                                  <UserPlus className="w-4 h-4" />
+                                  <span>{isFollowerGamer ? 'Follow Back' : 'Follow'}</span>
+                                </>
+                              )}
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void handleDirectChatCheck(selectedSearchUser).then((ok) => {
+                                  if (ok) setSearchOpen(false);
+                                });
+                              }}
+                              className={`min-h-[44px] rounded-full text-sm font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                                dmRestricted
+                                  ? 'bg-zinc-100 text-zinc-500 hover:bg-zinc-200'
+                                  : 'bg-[#0A0A0C] text-white hover:bg-zinc-800'
+                              }`}
+                            >
+                              {dmRestricted ? (
+                                <Lock className="w-4 h-4" />
+                              ) : (
+                                <MessageCircle className="w-4 h-4" />
+                              )}
+                              <span>Message</span>
+                            </button>
+                          </div>
+                          {dmRestricted && (
+                            <p className="text-[11px] text-zinc-500">
+                              Mutual follows required to DM @{selectedSearchUser.handle}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="space-y-2.5 pt-2 border-t border-black/10">
@@ -2051,11 +2790,18 @@ export function HomeFeedView({
                                   </div>
                                 </>
                               ) : (
-                                <div className="w-full h-full bg-zinc-100 p-2 flex items-center justify-center">
-                                  <p className="text-[11px] font-medium text-[#0A0A0C] line-clamp-4">
-                                    {post.content}
-                                  </p>
-                                </div>
+                                (() => {
+                                  const tTheme = getThoughtTheme(post.thoughtBg);
+                                  return (
+                                    <div
+                                      className={`w-full h-full ${tTheme.cardClass} ${tTheme.textClass} p-2 flex items-center justify-center`}
+                                    >
+                                      <p className="text-[11px] font-medium line-clamp-4">
+                                        {post.content}
+                                      </p>
+                                    </div>
+                                  );
+                                })()
                               )}
                             </div>
                           );

@@ -15,6 +15,7 @@
         "region": { "type": "string", "maxLength": 40 },
         "experienceLevel": { "type": "string", "maxLength": 40 },
         "playStyle": { "type": "string", "maxLength": 60 },
+        "dmPrivacy": { "type": "string", "enum": ["everyone", "mutuals"] },
         "onboardingCompleted": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -31,6 +32,7 @@
         "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
         "avatarUrl": { "type": "string", "maxLength": 200000 },
         "favoriteGame": { "type": "string", "maxLength": 50 },
+        "dmPrivacy": { "type": "string", "enum": ["everyone", "mutuals"] },
         "searchable": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -82,13 +84,41 @@
         "actorName": { "type": "string", "minLength": 1, "maxLength": 60 },
         "actorHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
         "actorAvatar": { "type": "string", "maxLength": 200000 },
-        "type": { "type": "string", "enum": ["like", "comment", "live", "message"] },
+        "type": { "type": "string", "enum": ["like", "comment", "live", "message", "follow"] },
         "postId": { "type": "string", "maxLength": 128 },
         "snippet": { "type": "string", "maxLength": 200 },
         "read": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["recipientId", "actorId", "actorName", "actorHandle", "type", "read", "createdAt"]
+    },
+    "UserFollower": {
+      "title": "UserFollower",
+      "description": "Follower relationship edge stored under the target user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "followerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "avatarUrl": { "type": "string", "maxLength": 200000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "followerId", "displayName", "handle", "createdAt"]
+    },
+    "UserFollowing": {
+      "title": "UserFollowing",
+      "description": "Following relationship edge stored under the acting user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "avatarUrl": { "type": "string", "maxLength": 200000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "targetUserId", "displayName", "handle", "createdAt"]
     },
     "Post": {
       "title": "Post",
@@ -101,6 +131,7 @@
         "authorAvatar": { "type": "string", "maxLength": 200000 },
         "type": { "type": "string", "enum": ["thought", "image", "video"] },
         "content": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "thoughtBg": { "type": "string", "maxLength": 40 },
         "mediaUrl": { "type": "string", "maxLength": 900000 },
         "mediaChunkCount": { "type": "number" },
         "mediaMimeType": { "type": "string", "maxLength": 80 },
@@ -139,7 +170,7 @@
     },
     "PostComment": {
       "title": "PostComment",
-      "description": "Comment on a Home feed post.",
+      "description": "Comment or nested reply on a Home feed post.",
       "type": "object",
       "properties": {
         "postId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -148,6 +179,9 @@
         "authorHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
         "authorAvatar": { "type": "string", "maxLength": 200000 },
         "text": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "parentCommentId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "replyToAuthorHandle": { "type": "string", "maxLength": 40 },
+        "replyToSnippet": { "type": "string", "maxLength": 160 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["postId", "authorId", "authorName", "authorHandle", "text", "createdAt"]
@@ -198,8 +232,14 @@
       "properties": {
         "type": { "type": "string", "enum": ["direct", "group"] },
         "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "description": { "type": "string", "maxLength": 300 },
         "avatarUrl": { "type": "string", "maxLength": 200000 },
         "isPublicGroup": { "type": "boolean" },
+        "onlyAdminsCanSend": { "type": "boolean" },
+        "onlyAdminsCanEditInfo": { "type": "boolean" },
+        "approveNewMembers": { "type": "boolean" },
+        "inviteLinkEnabled": { "type": "boolean" },
+        "inviteCode": { "type": "string", "maxLength": 24 },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "participantIds": { "type": "array" },
         "adminIds": { "type": "array" },
@@ -237,15 +277,91 @@
         "senderName": { "type": "string", "minLength": 1, "maxLength": 60 },
         "senderHandle": { "type": "string", "maxLength": 40 },
         "senderAvatar": { "type": "string", "maxLength": 200000 },
-        "type": { "type": "string", "enum": ["text", "image", "video"] },
+        "type": { "type": "string", "enum": ["text", "image", "video", "audio"] },
         "text": { "type": "string", "maxLength": 1000 },
         "mediaUrl": { "type": "string", "maxLength": 200000 },
         "replyToId": { "type": "string", "maxLength": 128 },
         "replyToSender": { "type": "string", "maxLength": 60 },
         "replyToSnippet": { "type": "string", "maxLength": 160 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "editedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["chatId", "senderId", "senderName", "type", "text", "createdAt"]
+    },
+    "Tournament": {
+      "title": "Tournament",
+      "description": "Competitive gaming tournament with registration, bracket rounds, and champion tracking.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "gameTitle": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "format": { "type": "string", "enum": ["1v1", "squad"] },
+        "maxParticipants": { "type": "number" },
+        "participantIds": { "type": "array" },
+        "participantCount": { "type": "number" },
+        "organizerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "organizerName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "organizerHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "organizerAvatar": { "type": "string", "maxLength": 200000 },
+        "prizeText": { "type": "string", "maxLength": 100 },
+        "rulesText": { "type": "string", "maxLength": 500 },
+        "scheduledAtText": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["open", "active", "completed"] },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "championId": { "type": "string", "maxLength": 128 },
+        "championName": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "gameTitle", "format", "maxParticipants", "participantIds", "participantCount", "organizerId", "organizerName", "organizerHandle", "scheduledAtText", "status", "visibility", "createdAt", "updatedAt"]
+    },
+    "TournamentParticipant": {
+      "title": "TournamentParticipant",
+      "description": "Registered player or squad inside an Arena tournament.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tournamentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "handle": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "avatarUrl": { "type": "string", "maxLength": 200000 },
+        "teamName": { "type": "string", "maxLength": 40 },
+        "seed": { "type": "number" },
+        "joinedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "tournamentId", "displayName", "handle", "seed", "joinedAt"]
+    },
+    "TournamentMatch": {
+      "title": "TournamentMatch",
+      "description": "Single bracket match inside an Arena tournament.",
+      "type": "object",
+      "properties": {
+        "tournamentId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "round": { "type": "number" },
+        "roundLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "matchIndex": { "type": "number" },
+        "playerAId": { "type": "string", "maxLength": 128 },
+        "playerAName": { "type": "string", "maxLength": 60 },
+        "playerBId": { "type": "string", "maxLength": 128 },
+        "playerBName": { "type": "string", "maxLength": 60 },
+        "scoreA": { "type": "number" },
+        "scoreB": { "type": "number" },
+        "winnerId": { "type": "string", "maxLength": 128 },
+        "winnerName": { "type": "string", "maxLength": 60 },
+        "roomCode": { "type": "string", "maxLength": 60 },
+        "liveStreamId": { "type": "string", "maxLength": 128 },
+        "proofUrl": { "type": "string", "maxLength": 200000 },
+        "proofSubmittedBy": { "type": "string", "maxLength": 128 },
+        "proofSubmittedByName": { "type": "string", "maxLength": 60 },
+        "proofNote": { "type": "string", "maxLength": 300 },
+        "proofSubmittedAt": { "type": "string", "format": "date-time" },
+        "approvedByEmail": { "type": "string", "maxLength": 120 },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["pending", "live", "completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tournamentId", "round", "roundLabel", "matchIndex", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -254,6 +370,8 @@
     "/users/{userId}/likedPosts/{postId}": { "schema": { "$ref": "#/entities/UserLikedPost" }, "description": "Owner-only liked post index." },
     "/users/{userId}/savedPosts/{postId}": { "schema": { "$ref": "#/entities/UserSavedPost" }, "description": "Owner-only saved/bookmarked post index." },
     "/users/{userId}/notifications/{notificationId}": { "schema": { "$ref": "#/entities/UserNotification" }, "description": "Owner-only activity notifications." },
+    "/users/{userId}/followers/{followerId}": { "schema": { "$ref": "#/entities/UserFollower" }, "description": "Users following this gamer." },
+    "/users/{userId}/following/{targetUserId}": { "schema": { "$ref": "#/entities/UserFollowing" }, "description": "Gamers followed by this user." },
     "/gamerDirectory/{userId}": { "schema": { "$ref": "#/entities/GamerDirectoryEntry" }, "description": "Searchable gamer directory for direct chats." },
     "/posts/{postId}": { "schema": { "$ref": "#/entities/Post" }, "description": "Public Home feed posts." },
     "/posts/{postId}/mediaChunks/{chunkId}": { "schema": { "$ref": "#/entities/PostMediaChunk" }, "description": "Legacy chunked video payloads." },
@@ -263,6 +381,9 @@
     "/streams/{streamId}/comments/{commentId}": { "schema": { "$ref": "#/entities/LiveComment" }, "description": "Live comments." },
     "/chats/{chatId}": { "schema": { "$ref": "#/entities/ChatThread" }, "description": "WhatsApp-style direct & group chats." },
     "/chats/{chatId}/members/{userId}": { "schema": { "$ref": "#/entities/ChatMember" }, "description": "Chat participants." },
-    "/chats/{chatId}/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessage" }, "description": "Chat messages." }
+    "/chats/{chatId}/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessage" }, "description": "Chat messages." },
+    "/tournaments/{tournamentId}": { "schema": { "$ref": "#/entities/Tournament" }, "description": "Arena competitive tournaments." },
+    "/tournaments/{tournamentId}/participants/{userId}": { "schema": { "$ref": "#/entities/TournamentParticipant" }, "description": "Tournament registered players." },
+    "/tournaments/{tournamentId}/matches/{matchId}": { "schema": { "$ref": "#/entities/TournamentMatch" }, "description": "Tournament bracket matches." }
   }
 }

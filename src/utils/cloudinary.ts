@@ -62,11 +62,41 @@ export function optimizeMediaDeliveryUrl(
   if (!url.includes(marker)) return url;
 
   const afterMarker = url.split(marker)[1] || '';
-  if (afterMarker.startsWith('f_auto') || afterMarker.startsWith('q_auto')) {
+  if (
+    afterMarker.startsWith('f_auto') ||
+    afterMarker.startsWith('q_auto') ||
+    afterMarker.startsWith('so_')
+  ) {
     return url;
   }
   const transform = kind === 'video' ? 'q_auto:good,vc_auto/' : 'f_auto,q_auto/';
   return url.replace(marker, `${marker}${transform}`);
+}
+
+/**
+ * Applies start/end trim timestamps to a Cloudinary or direct video URL.
+ */
+export function applyVideoTrimToUrl(
+  url: string,
+  startSec?: number,
+  endSec?: number
+): string {
+  if (!url) return url;
+  const start = typeof startSec === 'number' && startSec >= 0 ? Number(startSec.toFixed(1)) : 0;
+  const end = typeof endSec === 'number' && endSec > start ? Number(endSec.toFixed(1)) : 0;
+  if (!end && start <= 0) return url;
+
+  if (url.startsWith('https://res.cloudinary.com/') && url.includes('/video/upload/')) {
+    const [prefix, rest] = url.split('/video/upload/');
+    const stripped = rest
+      .replace(/^so_[^/,]+,eo_[^/,]+,?/i, '')
+      .replace(/^q_auto(:good)?,vc_auto\//i, '');
+    const trimPart = end > start ? `so_${start},eo_${end},` : `so_${start},`;
+    return `${prefix}/video/upload/${trimPart}q_auto:good,vc_auto/${stripped}`;
+  }
+
+  const base = url.split('#')[0];
+  return end > start ? `${base}#t=${start},${end}` : `${base}#t=${start}`;
 }
 
 /**
@@ -76,10 +106,12 @@ export function getVideoPosterUrl(url?: string): string | null {
   if (!url || !url.startsWith('https://res.cloudinary.com/') || !url.includes('/video/upload/')) {
     return null;
   }
-  const cleanBase = url
-    .replace('/video/upload/q_auto:good,vc_auto/', '/video/upload/')
-    .replace('/video/upload/q_auto,vc_auto/', '/video/upload/')
-    .replace('/video/upload/', '/video/upload/so_0,f_jpg,q_auto,w_480/');
+  const [prefix, rest] = url.split('/video/upload/');
+  const cleanedRest = rest
+    .replace(/^so_[^/,]+,eo_[^/,]+,?/i, '')
+    .replace(/^so_[^/,]+,?/i, '')
+    .replace(/^q_auto(:good)?,vc_auto\//i, '');
+  const cleanBase = `${prefix}/video/upload/so_0,f_jpg,q_auto,w_480/${cleanedRest}`;
   return cleanBase.replace(/\.(mp4|mov|webm|mkv|avi)(\?.*)?$/i, '.jpg$2');
 }
 

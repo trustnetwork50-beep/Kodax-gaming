@@ -7,6 +7,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -19,16 +20,30 @@ import {
 import {
   ArrowLeft,
   Camera,
+  Check,
   CheckCheck,
+  CirclePlus,
+  Copy,
   Film,
+  Globe,
   Image as ImageIcon,
+  Link2,
+  Lock,
   LogIn,
   MessageCircle,
+  Mic,
+  Pencil,
   Plus,
+  RefreshCw,
   Reply,
   Search,
   Send,
+  Settings,
+  Shield,
+  ShieldCheck,
+  Sticker,
   Trash2,
+  UserMinus,
   UserPlus,
   Users,
   X,
@@ -45,6 +60,7 @@ import {
   VALIDATION_LIMITS,
 } from '../types';
 import { uploadToCloudinary } from '../utils/cloudinary';
+import { canStartDirectMessage } from '../utils/follows';
 import { formatChatListTime, formatChatTime } from '../utils/media';
 
 interface CommunityViewProps {
@@ -54,6 +70,17 @@ interface CommunityViewProps {
   onWatchStream?: (streamId: string) => void;
   requestedDmUser?: GamerDirectoryEntry | null;
   onClearRequestedDmUser?: () => void;
+  requestedChatId?: string | null;
+  onClearRequestedChatId?: () => void;
+}
+
+function generateInviteCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = 'KDX-';
+  for (let i = 0; i < 6; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
 }
 
 type ChatFilterTab = 'all' | 'direct' | 'group' | 'discover';
@@ -79,12 +106,264 @@ function formatDateBadge(timestampMs: number): string {
   return date.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+const CHAT_QUICK_REACTIONS = ['🔥', '🎮', '⚽', '🏆', '😂', '👏', '💯', '❤️'];
+
+function formatRecordingTimer(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+interface SwipeableChatRowProps {
+  message: ChatMessage;
+  isMine: boolean;
+  isGroup: boolean;
+  onSwipeReply: (msg: ChatMessage) => void;
+  onLongPress: (msg: ChatMessage) => void;
+  onOpenImage: (url: string) => void;
+}
+
+function SwipeableChatRow({
+  message,
+  isMine,
+  isGroup,
+  onSwipeReply,
+  onLongPress,
+  onOpenImage,
+}: SwipeableChatRowProps) {
+  const [swipeX, setSwipeX] = useState(0);
+  const touchStartRef = useRef<{ x: number; y: number; swiping: boolean } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef(false);
+
+  const clearLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => clearLongPress, []);
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    touchStartRef.current = { x: t.clientX, y: t.clientY, swiping: false };
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!touchStartRef.current || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - touchStartRef.current.x;
+    const dy = t.clientY - touchStartRef.current.y;
+
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+      clearLongPress();
+    }
+
+    if (!touchStartRef.current.swiping) {
+      if (dx < -10 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+        touchStartRef.current.swiping = true;
+      } else {
+        return;
+      }
+    }
+
+    const clamped = Math.max(-64, Math.min(0, dx));
+    setSwipeX(clamped);
+  };
+
+  const handleTouchEnd = () => {
+    if (touchStartRef.current?.swiping && swipeX <= -42) {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(12);
+      }
+      onSwipeReply(message);
+    }
+    touchStartRef.current = null;
+    setSwipeX(0);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button === 2) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('audio, video')) return;
+    longPressFiredRef.current = false;
+    clearLongPress();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressFiredRef.current = true;
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(14);
+      }
+      onLongPress(message);
+    }, 450);
+    // Cancel timer if mouse/pointer moves significantly
+    const onMove = (ev: PointerEvent) => {
+      if (Math.abs(ev.clientX - startX) > 10 || Math.abs(ev.clientY - startY) > 10) {
+        clearLongPress();
+        window.removeEventListener('pointermove', onMove);
+      }
+    };
+    window.addEventListener('pointermove', onMove, { passive: true });
+    window.addEventListener('pointerup', () => window.removeEventListener('pointermove', onMove), {
+      once: true,
+    });
+  };
+
+  const replyProgress = Math.min(1, Math.abs(swipeX) / 42);
+
+  return (
+    <div
+      className="relative overflow-hidden touch-pan-y select-none"
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+      onTouchCancel={() => {
+        touchStartRef.current = null;
+        setSwipeX(0);
+        clearLongPress();
+      }}
+    >
+      {/* Swipe-left Reply Indicator */}
+      <div
+        className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white/95 text-[#0A0A0C] flex items-center justify-center shadow-sm transition-opacity"
+        style={{
+          opacity: replyProgress,
+          transform: `translateY(-50%) scale(${0.7 + replyProgress * 0.3})`,
+        }}
+      >
+        <Reply className="w-4 h-4" />
+      </div>
+
+      <div
+        onPointerDown={handlePointerDown}
+        onPointerUp={clearLongPress}
+        onPointerCancel={clearLongPress}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          clearLongPress();
+          onLongPress(message);
+        }}
+        style={{
+          transform: swipeX ? `translateX(${swipeX}px)` : undefined,
+          transition: swipeX === 0 ? 'transform 180ms ease-out' : 'none',
+        }}
+        className={`flex items-end gap-1.5 ${isMine ? 'justify-end' : 'justify-start'}`}
+      >
+        {!isMine && isGroup && (
+          <div className="w-6 h-6 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-[9px] font-bold shrink-0 overflow-hidden mb-0.5">
+            {message.senderAvatar ? (
+              <img
+                src={message.senderAvatar}
+                alt={message.senderName}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              message.senderName.slice(0, 2).toUpperCase()
+            )}
+          </div>
+        )}
+
+        <div
+          className={`relative max-w-[74%] sm:max-w-[58%] rounded-2xl px-3 py-1.5 shadow-sm ${
+            isMine
+              ? 'bg-[#0A0A0C] text-white rounded-br-sm'
+              : 'bg-white text-[#0A0A0C] rounded-bl-sm'
+          }`}
+        >
+          {!isMine && isGroup && (
+            <p className="text-[11px] font-bold text-emerald-700 mb-0.5">
+              {message.senderName}
+            </p>
+          )}
+
+          {message.replyToSnippet && (
+            <div
+              className={`mb-1 rounded-lg px-2 py-1 text-[11px] border-l-2 ${
+                isMine
+                  ? 'bg-white/10 border-emerald-400 text-white/85'
+                  : 'bg-zinc-100 border-[#0A0A0C] text-zinc-700'
+              }`}
+            >
+              <p className="font-bold truncate">{message.replyToSender}</p>
+              <p className="truncate opacity-85">{message.replyToSnippet}</p>
+            </div>
+          )}
+
+          {message.type === 'image' && message.mediaUrl && (
+            <button
+              type="button"
+              onClick={() => {
+                if (!longPressFiredRef.current) {
+                  onOpenImage(message.mediaUrl || '');
+                }
+              }}
+              className="block mb-1 rounded-xl overflow-hidden bg-black/10"
+            >
+              <img
+                src={message.mediaUrl}
+                alt="Chat attachment"
+                referrerPolicy="no-referrer"
+                className="max-h-56 w-full object-cover"
+              />
+            </button>
+          )}
+
+          {message.type === 'video' && message.mediaUrl && (
+            <div className="mb-1 rounded-xl overflow-hidden bg-black">
+              <video
+                src={message.mediaUrl}
+                controls
+                playsInline
+                preload="metadata"
+                className="max-h-56 w-full object-contain"
+              />
+            </div>
+          )}
+
+          {message.type === 'audio' && message.mediaUrl && (
+            <div className="py-0.5">
+              <audio
+                src={message.mediaUrl}
+                controls
+                preload="metadata"
+                className="w-52 sm:w-60 h-9"
+              />
+            </div>
+          )}
+
+          {message.text && (
+            <p className="text-[14.5px] leading-snug whitespace-pre-wrap break-words">
+              {message.text}
+            </p>
+          )}
+
+          <div
+            className={`mt-0.5 flex items-center justify-end gap-1 text-[10.5px] font-mono-nums ${
+              isMine ? 'text-white/70' : 'text-zinc-400'
+            }`}
+          >
+            {message.editedAtMs && <span className="italic opacity-80">edited</span>}
+            <span>{formatChatTime(message.createdAtMs)}</span>
+            {isMine && <CheckCheck className="w-3 h-3 text-emerald-400" />}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function CommunityView({
   currentUserId,
   profile,
   onRequireAuth,
   requestedDmUser = null,
   onClearRequestedDmUser,
+  requestedChatId = null,
+  onClearRequestedChatId,
 }: CommunityViewProps) {
   const [chats, setChats] = useState<ChatThread[]>([]);
   const [publicGroups, setPublicGroups] = useState<ChatThread[]>([]);
@@ -101,18 +380,28 @@ export function CommunityView({
   const [msgText, setMsgText] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
+  const [editingMessage, setEditingMessage] = useState<ChatMessage | null>(null);
+  const [contextMsg, setContextMsg] = useState<ChatMessage | null>(null);
+  const [stickerTrayOpen, setStickerTrayOpen] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [recordingAudio, setRecordingAudio] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [expandedImageUrl, setExpandedImageUrl] = useState<string | null>(null);
 
-  // Modals: New DM, New Group, Group Info
+  // Modals: New DM, New Group, Group Info & WhatsApp Settings
   const [newDmOpen, setNewDmOpen] = useState(false);
   const [dmSearch, setDmSearch] = useState('');
+  const [dmNotice, setDmNotice] = useState<string | null>(null);
   const [creatingChat, setCreatingChat] = useState(false);
+  const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
+  const [followerIds, setFollowerIds] = useState<Set<string>>(new Set());
 
   const [newGroupOpen, setNewGroupOpen] = useState(false);
   const [groupName, setGroupName] = useState('');
+  const [groupDescription, setGroupDescription] = useState('');
   const [groupAvatarUrl, setGroupAvatarUrl] = useState('');
   const [groupPublic, setGroupPublic] = useState(true);
   const [selectedMemberUids, setSelectedMemberUids] = useState<Set<string>>(new Set());
@@ -120,11 +409,25 @@ export function CommunityView({
 
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [editGroupName, setEditGroupName] = useState('');
+  const [editGroupDesc, setEditGroupDesc] = useState('');
+  const [groupSettingsNotice, setGroupSettingsNotice] = useState<string | null>(null);
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [joinCodeError, setJoinCodeError] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const textInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const groupAvatarInputRef = useRef<HTMLInputElement | null>(null);
+  const editGroupAvatarInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<BlobPart[]>([]);
+  const audioStreamRef = useRef<MediaStream | null>(null);
+  const recordTimerRef = useRef<number | null>(null);
+  const discardAudioRef = useRef(false);
 
   // Subscribe to gamer directory (for 1-on-1 DMs & peer display names)
   useEffect(() => {
@@ -150,6 +453,7 @@ export function CommunityView({
             handle: String(data.handle || 'kodax'),
             avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
             favoriteGame: data.favoriteGame ? String(data.favoriteGame) : undefined,
+            dmPrivacy: data.dmPrivacy === 'mutuals' ? 'mutuals' : 'everyone',
             searchable: true,
             updatedAtMs:
               data.updatedAt && typeof data.updatedAt.toMillis === 'function'
@@ -165,6 +469,38 @@ export function CommunityView({
     );
 
     return unsub;
+  }, [currentUserId]);
+
+  useEffect(() => {
+    if (!currentUserId) {
+      setFollowingIds(new Set());
+      setFollowerIds(new Set());
+      return;
+    }
+
+    const unsubFollowing = onSnapshot(
+      query(
+        collection(db, 'users', currentUserId, 'following'),
+        where('userId', '==', currentUserId),
+        limit(200)
+      ),
+      (snap) => setFollowingIds(new Set(snap.docs.map((d) => d.id))),
+      () => {}
+    );
+    const unsubFollowers = onSnapshot(
+      query(
+        collection(db, 'users', currentUserId, 'followers'),
+        where('userId', '==', currentUserId),
+        limit(200)
+      ),
+      (snap) => setFollowerIds(new Set(snap.docs.map((d) => d.id))),
+      () => {}
+    );
+
+    return () => {
+      unsubFollowing();
+      unsubFollowers();
+    };
   }, [currentUserId]);
 
   const directoryByUid = useMemo(() => {
@@ -198,8 +534,14 @@ export function CommunityView({
             id: d.id,
             type: data.type === 'direct' ? 'direct' : 'group',
             name: String(data.name || 'Chat'),
+            description: data.description ? String(data.description) : undefined,
             avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
             isPublicGroup: Boolean(data.isPublicGroup),
+            onlyAdminsCanSend: Boolean(data.onlyAdminsCanSend),
+            onlyAdminsCanEditInfo: Boolean(data.onlyAdminsCanEditInfo),
+            approveNewMembers: Boolean(data.approveNewMembers),
+            inviteLinkEnabled: Boolean(data.inviteLinkEnabled),
+            inviteCode: data.inviteCode ? String(data.inviteCode) : undefined,
             createdBy: String(data.createdBy || ''),
             participantIds: Array.isArray(data.participantIds)
               ? (data.participantIds as string[])
@@ -246,8 +588,14 @@ export function CommunityView({
             id: d.id,
             type: 'group',
             name: String(data.name || 'Group Chat'),
+            description: data.description ? String(data.description) : undefined,
             avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
             isPublicGroup: true,
+            onlyAdminsCanSend: Boolean(data.onlyAdminsCanSend),
+            onlyAdminsCanEditInfo: Boolean(data.onlyAdminsCanEditInfo),
+            approveNewMembers: Boolean(data.approveNewMembers),
+            inviteLinkEnabled: Boolean(data.inviteLinkEnabled),
+            inviteCode: data.inviteCode ? String(data.inviteCode) : undefined,
             createdBy: String(data.createdBy || ''),
             participantIds: Array.isArray(data.participantIds)
               ? (data.participantIds as string[])
@@ -291,6 +639,19 @@ export function CommunityView({
     [chats, publicGroups, activeChatId]
   );
 
+  useEffect(() => {
+    if (!requestedChatId) return;
+    setActiveChatId(requestedChatId);
+    onClearRequestedChatId?.();
+  }, [requestedChatId, onClearRequestedChatId]);
+
+  useEffect(() => {
+    if (!groupInfoOpen || !activeChat) return;
+    setEditGroupName(activeChat.name);
+    setEditGroupDesc(activeChat.description || '');
+    setGroupSettingsNotice(null);
+  }, [groupInfoOpen, activeChat?.id]);
+
   // Subscribe to messages & members for active chat
   useEffect(() => {
     if (!activeChatId || !currentUserId) {
@@ -327,6 +688,10 @@ export function CommunityView({
               data.createdAt && typeof data.createdAt.toMillis === 'function'
                 ? data.createdAt.toMillis()
                 : Date.now(),
+            editedAtMs:
+              data.editedAt && typeof data.editedAt.toMillis === 'function'
+                ? data.editedAt.toMillis()
+                : undefined,
           };
         });
         setMessages(list);
@@ -407,6 +772,7 @@ export function CommunityView({
     }
     if (target.uid === currentUserId) return;
 
+    setDmNotice(null);
     setCreatingChat(true);
     const sorted = [currentUserId, target.uid].sort();
     const dmId = `dm_${sorted[0]}_${sorted[1]}`;
@@ -415,6 +781,14 @@ export function CommunityView({
     try {
       const existingSnap = await getDoc(chatRef);
       if (!existingSnap.exists()) {
+        const dirEntry = directoryByUid.get(target.uid);
+        const effectivePrivacy = target.dmPrivacy || dirEntry?.dmPrivacy || 'everyone';
+        const isMutual = followingIds.has(target.uid) && followerIds.has(target.uid);
+        if (!canStartDirectMessage(effectivePrivacy, isMutual)) {
+          setDmNotice(`@${target.handle} only accepts DMs from mutual followers.`);
+          setCreatingChat(false);
+          return;
+        }
         const batch = writeBatch(db);
         batch.set(chatRef, {
           type: 'direct',
@@ -532,6 +906,10 @@ export function CommunityView({
         type: 'group',
         name: cleanName,
         isPublicGroup: groupPublic,
+        onlyAdminsCanSend: false,
+        onlyAdminsCanEditInfo: true,
+        inviteLinkEnabled: true,
+        inviteCode: generateInviteCode(),
         createdBy: currentUserId,
         participantIds,
         adminIds: [currentUserId],
@@ -541,6 +919,10 @@ export function CommunityView({
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
+      const cleanDesc = groupDescription.trim().slice(0, 300);
+      if (cleanDesc) {
+        chatPayload.description = cleanDesc;
+      }
       if (groupAvatarUrl) {
         chatPayload.avatarUrl = groupAvatarUrl;
       }
@@ -572,6 +954,7 @@ export function CommunityView({
 
       await batch.commit();
       setGroupName('');
+      setGroupDescription('');
       setGroupAvatarUrl('');
       setSelectedMemberUids(new Set());
       setNewGroupOpen(false);
@@ -624,6 +1007,56 @@ export function CommunityView({
     }
   };
 
+  const handleJoinByInviteCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUserId || !profile) {
+      onRequireAuth();
+      return;
+    }
+    const cleanCode = joinCodeInput.trim().toUpperCase();
+    if (!cleanCode) return;
+
+    setJoinCodeError(null);
+    setBusyAction(true);
+    try {
+      const snap = await getDocs(
+        query(
+          collection(db, 'chats'),
+          where('inviteCode', '==', cleanCode),
+          where('inviteLinkEnabled', '==', true),
+          limit(1)
+        )
+      );
+      if (snap.empty) {
+        setJoinCodeError('No active group found with that invite code.');
+        return;
+      }
+      const d = snap.docs[0];
+      const data = d.data();
+      const targetGroup: ChatThread = {
+        id: d.id,
+        type: 'group',
+        name: String(data.name || 'Group'),
+        isPublicGroup: Boolean(data.isPublicGroup),
+        createdBy: String(data.createdBy || ''),
+        participantIds: Array.isArray(data.participantIds) ? (data.participantIds as string[]) : [],
+        adminIds: Array.isArray(data.adminIds) ? (data.adminIds as string[]) : [],
+        lastMessageText: String(data.lastMessageText || ''),
+        lastMessageSenderName: String(data.lastMessageSenderName || ''),
+        lastMessageAtMs: Date.now(),
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      };
+      await handleJoinPublicGroup(targetGroup);
+      setJoinCodeInput('');
+    } catch (error) {
+      setJoinCodeError('Unable to join with that code right now.');
+      handleFirestoreError(error, OperationType.LIST, 'chats');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const handleLeaveGroup = async (group: ChatThread) => {
     if (!currentUserId || group.createdBy === currentUserId) return;
     setBusyAction(true);
@@ -632,6 +1065,7 @@ export function CommunityView({
       batch.delete(doc(db, 'chats', group.id, 'members', currentUserId));
       batch.update(doc(db, 'chats', group.id), {
         participantIds: arrayRemove(currentUserId),
+        adminIds: arrayRemove(currentUserId),
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
@@ -674,6 +1108,157 @@ export function CommunityView({
     }
   };
 
+  const handleToggleMemberAdmin = async (group: ChatThread, member: ChatMember) => {
+    if (!currentUserId || !group.adminIds.includes(currentUserId)) return;
+    if (member.userId === group.createdBy) return;
+
+    const makeAdmin = !group.adminIds.includes(member.userId);
+    setBusyAction(true);
+    setGroupSettingsNotice(null);
+    try {
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'chats', group.id), {
+        adminIds: makeAdmin ? arrayUnion(member.userId) : arrayRemove(member.userId),
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'chats', group.id, 'members', member.userId), {
+        role: makeAdmin ? 'admin' : 'member',
+      });
+      await batch.commit();
+      setGroupSettingsNotice(
+        makeAdmin
+          ? `${member.displayName} is now a group admin.`
+          : `${member.displayName} is no longer an admin.`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `chats/${group.id}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRemoveGroupMember = async (group: ChatThread, member: ChatMember) => {
+    if (!currentUserId || !group.adminIds.includes(currentUserId)) return;
+    if (member.userId === group.createdBy) return;
+
+    setBusyAction(true);
+    setGroupSettingsNotice(null);
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'chats', group.id, 'members', member.userId));
+      batch.update(doc(db, 'chats', group.id), {
+        participantIds: arrayRemove(member.userId),
+        adminIds: arrayRemove(member.userId),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setGroupSettingsNotice(`Removed ${member.displayName} from the group.`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `chats/${group.id}/members/${member.userId}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSaveGroupInfo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeChat || activeChat.type !== 'group' || !currentUserId) return;
+    const isAdminUser = activeChat.adminIds.includes(currentUserId);
+    if (!isAdminUser && activeChat.onlyAdminsCanEditInfo) return;
+
+    const cleanName = editGroupName.trim().slice(0, VALIDATION_LIMITS.CHAT_NAME_MAX);
+    const cleanDesc = editGroupDesc.trim().slice(0, 300);
+    if (!cleanName) return;
+
+    setBusyAction(true);
+    setGroupSettingsNotice(null);
+    try {
+      await updateDoc(doc(db, 'chats', activeChat.id), {
+        name: cleanName,
+        description: cleanDesc,
+        updatedAt: serverTimestamp(),
+      });
+      setGroupSettingsNotice('Group info updated.');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `chats/${activeChat.id}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleUpdateGroupIcon = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !activeChat || activeChat.type !== 'group' || !currentUserId) return;
+    const isAdminUser = activeChat.adminIds.includes(currentUserId);
+    if (!isAdminUser && activeChat.onlyAdminsCanEditInfo) return;
+
+    setBusyAction(true);
+    setGroupSettingsNotice(null);
+    try {
+      const res = await uploadToCloudinary(file, {
+        folder: 'kodax/chats',
+        resourceType: 'image',
+      });
+      await updateDoc(doc(db, 'chats', activeChat.id), {
+        avatarUrl: res.secureUrl,
+        updatedAt: serverTimestamp(),
+      });
+      setGroupSettingsNotice('Group photo updated.');
+    } catch (err) {
+      setGroupSettingsNotice(
+        err instanceof Error ? err.message : 'Unable to update group photo.'
+      );
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleToggleGroupSetting = async (
+    field: 'onlyAdminsCanSend' | 'onlyAdminsCanEditInfo' | 'isPublicGroup' | 'inviteLinkEnabled',
+    nextValue: boolean
+  ) => {
+    if (!activeChat || activeChat.type !== 'group' || !currentUserId) return;
+    if (!activeChat.adminIds.includes(currentUserId)) return;
+
+    setBusyAction(true);
+    setGroupSettingsNotice(null);
+    try {
+      const payload: Record<string, unknown> = {
+        [field]: nextValue,
+        updatedAt: serverTimestamp(),
+      };
+      if (field === 'inviteLinkEnabled' && nextValue && !activeChat.inviteCode) {
+        payload.inviteCode = generateInviteCode();
+      }
+      await updateDoc(doc(db, 'chats', activeChat.id), payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `chats/${activeChat.id}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleResetInviteCode = async () => {
+    if (!activeChat || activeChat.type !== 'group' || !currentUserId) return;
+    if (!activeChat.adminIds.includes(currentUserId)) return;
+
+    setBusyAction(true);
+    setGroupSettingsNotice(null);
+    try {
+      await updateDoc(doc(db, 'chats', activeChat.id), {
+        inviteLinkEnabled: true,
+        inviteCode: generateInviteCode(),
+        updatedAt: serverTimestamp(),
+      });
+      setGroupSettingsNotice('New group invite code generated.');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `chats/${activeChat.id}`);
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const sendMessagePayload = async (
     type: ChatMessageType,
     text: string,
@@ -688,7 +1273,9 @@ export function CommunityView({
         ? cleanText || 'Photo'
         : type === 'video'
           ? cleanText || 'Video'
-          : cleanText;
+          : type === 'audio'
+            ? 'Voice note'
+            : cleanText;
 
     const batch = writeBatch(db);
     const msgRef = doc(collection(db, 'chats', activeChat.id, 'messages'));
@@ -711,7 +1298,12 @@ export function CommunityView({
       payload.replyToId = replyingTo.id;
       payload.replyToSender = replyingTo.senderName.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
       payload.replyToSnippet = (
-        replyingTo.text || (replyingTo.type === 'video' ? 'Video' : 'Photo')
+        replyingTo.text ||
+        (replyingTo.type === 'video'
+          ? 'Video'
+          : replyingTo.type === 'audio'
+            ? 'Voice note'
+            : 'Photo')
       ).slice(0, 140);
     }
 
@@ -727,16 +1319,142 @@ export function CommunityView({
     setReplyingTo(null);
   };
 
+  const cleanupAudioRecorder = () => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    audioStreamRef.current?.getTracks().forEach((track) => track.stop());
+    audioStreamRef.current = null;
+    mediaRecorderRef.current = null;
+    audioChunksRef.current = [];
+    setRecordingAudio(false);
+    setRecordingSeconds(0);
+  };
+
+  useEffect(() => {
+    return () => {
+      discardAudioRef.current = true;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      cleanupAudioRecorder();
+    };
+  }, [activeChatId]);
+
+  const handleStartVoiceNote = async () => {
+    if (!activeChat || !currentUserId || recordingAudio || uploadingMedia) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setMediaError('Voice recording is not supported on this device.');
+      return;
+    }
+
+    setMediaError(null);
+    setStickerTrayOpen(false);
+    setAttachMenuOpen(false);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      audioStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      audioChunksRef.current = [];
+      discardAudioRef.current = false;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const shouldDiscard = discardAudioRef.current;
+        const rawChunks = [...audioChunksRef.current];
+        const finalType = recorder.mimeType || 'audio/webm';
+        cleanupAudioRecorder();
+
+        if (shouldDiscard || rawChunks.length === 0) return;
+
+        const blob = new Blob(rawChunks, { type: finalType });
+        const ext = finalType.includes('mp4') ? 'm4a' : 'webm';
+        const file = new File([blob], `voice-${Date.now()}.${ext}`, { type: finalType });
+
+        setUploadingMedia(true);
+        setUploadPercent(10);
+        try {
+          const uploaded = await uploadToCloudinary(file, {
+            folder: 'kodax/chats',
+            resourceType: 'video',
+            onProgress: (pct) => setUploadPercent(pct),
+          });
+          await sendMessagePayload('audio', '', uploaded.secureUrl);
+        } catch (err) {
+          setMediaError(err instanceof Error ? err.message : 'Unable to send voice note.');
+        } finally {
+          setUploadingMedia(false);
+          setUploadPercent(0);
+        }
+      };
+
+      recorder.start();
+      setRecordingAudio(true);
+      setRecordingSeconds(0);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds((prev) => prev + 1);
+      }, 1000);
+    } catch {
+      cleanupAudioRecorder();
+      setMediaError('Microphone permission is required for voice notes.');
+    }
+  };
+
+  const handleStopVoiceNote = (cancel: boolean) => {
+    discardAudioRef.current = cancel;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    } else {
+      cleanupAudioRecorder();
+    }
+  };
+
   const handleSendText = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!msgText.trim() || sendingMsg) return;
+    const trimmed = msgText.trim();
+    if (!trimmed || sendingMsg || !activeChat || !currentUserId) return;
     setMediaError(null);
+    setStickerTrayOpen(false);
+    setAttachMenuOpen(false);
     setSendingMsg(true);
     try {
-      await sendMessagePayload('text', msgText);
-      setMsgText('');
+      if (editingMessage) {
+        if (editingMessage.senderId === currentUserId && editingMessage.type === 'text') {
+          await updateDoc(doc(db, 'chats', activeChat.id, 'messages', editingMessage.id), {
+            text: trimmed.slice(0, VALIDATION_LIMITS.CHAT_MSG_MAX),
+            editedAt: serverTimestamp(),
+          });
+        }
+        setEditingMessage(null);
+        setMsgText('');
+      } else {
+        await sendMessagePayload('text', trimmed);
+        setMsgText('');
+      }
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `chats/${activeChat?.id}/messages`);
+      handleFirestoreError(
+        error,
+        editingMessage ? OperationType.UPDATE : OperationType.CREATE,
+        editingMessage
+          ? `chats/${activeChat.id}/messages/${editingMessage.id}`
+          : `chats/${activeChat.id}/messages`
+      );
     } finally {
       setSendingMsg(false);
     }
@@ -751,6 +1469,8 @@ export function CommunityView({
     if (!file || !activeChat || !currentUserId) return;
 
     setMediaError(null);
+    setStickerTrayOpen(false);
+    setAttachMenuOpen(false);
     setUploadingMedia(true);
     setUploadPercent(5);
 
@@ -773,9 +1493,16 @@ export function CommunityView({
   };
 
   const handleDeleteMessage = async (msg: ChatMessage) => {
-    if (!activeChat || !currentUserId || msg.senderId !== currentUserId) return;
+    if (!activeChat || !currentUserId) return;
+    const isAdminInGroup =
+      activeChat.type === 'group' && activeChat.adminIds.includes(currentUserId);
+    if (msg.senderId !== currentUserId && !isAdminInGroup) return;
     try {
       await deleteDoc(doc(db, 'chats', activeChat.id, 'messages', msg.id));
+      if (editingMessage?.id === msg.id) {
+        setEditingMessage(null);
+        setMsgText('');
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `chats/${activeChat.id}/messages/${msg.id}`);
     }
@@ -825,11 +1552,11 @@ export function CommunityView({
   const isParticipant = activeChat ? activeChat.participantIds.includes(currentUserId) : false;
 
   return (
-    <div className="max-w-6xl mx-auto md:px-4 md:pt-3 pb-16 md:pb-20">
-      <div className="h-[calc(100dvh-120px)] md:h-[calc(100dvh-144px)] bg-white md:border md:border-black/10 md:rounded-3xl md:shadow-sm overflow-hidden flex">
+    <div className="max-w-6xl mx-auto md:px-3 md:pt-2 pb-20 md:pb-2">
+      <div className="h-[calc(100dvh-134px)] md:h-[calc(100dvh-138px)] bg-white md:border md:border-black/10 md:rounded-3xl md:shadow-sm overflow-hidden flex">
         {/* LEFT PANE: WhatsApp Chats List */}
         <aside
-          className={`w-full md:w-[360px] lg:w-[390px] shrink-0 border-r border-black/10 flex flex-col bg-white ${
+          className={`w-full md:w-[340px] lg:w-[370px] shrink-0 border-r border-black/10 flex flex-col bg-white ${
             activeChatId ? 'hidden md:flex' : 'flex'
           }`}
         >
@@ -896,6 +1623,32 @@ export function CommunityView({
                 </button>
               ))}
             </div>
+
+            {/* Join Private or Public Group via Invite Code */}
+            {filterTab === 'discover' && (
+              <form onSubmit={(e) => void handleJoinByInviteCode(e)} className="space-y-1.5 pt-1">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    maxLength={24}
+                    value={joinCodeInput}
+                    onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                    placeholder="Join with invite code (e.g. KDX-7M9P2A)"
+                    className="flex-1 min-h-[38px] rounded-full bg-zinc-100 px-3.5 text-xs font-mono-nums text-[#0A0A0C] placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busyAction || !joinCodeInput.trim()}
+                    className="min-h-[38px] px-3.5 rounded-full bg-[#0A0A0C] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-45 shrink-0"
+                  >
+                    Join
+                  </button>
+                </div>
+                {joinCodeError && (
+                  <p className="text-[11px] font-medium text-red-600 px-1">{joinCodeError}</p>
+                )}
+              </form>
+            )}
           </div>
 
           {/* Conversation Rows */}
@@ -985,27 +1738,35 @@ export function CommunityView({
           </div>
         </aside>
 
-        {/* RIGHT PANE: WhatsApp Active Conversation */}
+        {/* RIGHT PANE: Maximized Active Conversation */}
         <section
           className={`flex-1 flex flex-col min-w-0 ${
-            activeChatId ? 'flex' : 'hidden md:flex'
+            activeChatId
+              ? 'fixed inset-0 z-50 h-dvh bg-white md:static md:inset-auto md:z-auto md:h-auto flex'
+              : 'hidden md:flex'
           }`}
         >
           {activeChat && activeMeta ? (
             <>
               {/* Conversation Header */}
-              <div className="h-16 px-3 sm:px-4 bg-white border-b border-black/10 flex items-center justify-between gap-3 shrink-0">
-                <div className="flex items-center gap-2.5 min-w-0">
+              <div className="h-14 px-2.5 sm:px-4 bg-white border-b border-black/10 flex items-center justify-between gap-2.5 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
                   <button
                     type="button"
-                    onClick={() => setActiveChatId(null)}
+                    onClick={() => {
+                      setActiveChatId(null);
+                      setEditingMessage(null);
+                      setReplyingTo(null);
+                      setStickerTrayOpen(false);
+                      setAttachMenuOpen(false);
+                    }}
                     aria-label="Back to chats"
                     className="md:hidden min-h-[44px] min-w-[44px] -ml-1 flex items-center justify-center rounded-full hover:bg-black/5 text-[#0A0A0C]"
                   >
                     <ArrowLeft className="w-5 h-5" />
                   </button>
 
-                  <div className="w-10 h-10 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-sm font-bold shrink-0 overflow-hidden">
+                  <div className="w-9 h-9 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
                     {activeMeta.avatarUrl ? (
                       <img
                         src={activeMeta.avatarUrl}
@@ -1014,17 +1775,17 @@ export function CommunityView({
                         className="w-full h-full object-cover"
                       />
                     ) : activeChat.type === 'group' ? (
-                      <Users className="w-5 h-5" />
+                      <Users className="w-4 h-4" />
                     ) : (
                       activeMeta.initials
                     )}
                   </div>
 
                   <div className="min-w-0">
-                    <h2 className="font-display text-base font-bold text-[#0A0A0C] truncate">
+                    <h2 className="font-display text-[15px] font-bold text-[#0A0A0C] truncate leading-tight">
                       {activeMeta.title}
                     </h2>
-                    <p className="text-xs text-zinc-500 font-mono-nums truncate">
+                    <p className="text-[11px] text-zinc-500 font-mono-nums truncate">
                       {activeMeta.subtitle}
                     </p>
                   </div>
@@ -1034,252 +1795,354 @@ export function CommunityView({
                   <button
                     type="button"
                     onClick={() => setGroupInfoOpen(true)}
-                    aria-label="Group info and members"
-                    className="min-h-[42px] px-3.5 rounded-full bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C] text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                    aria-label="Group info and settings"
+                    className="min-h-[40px] px-3 rounded-full bg-zinc-100 hover:bg-zinc-200 text-[#0A0A0C] text-xs font-semibold flex items-center gap-1.5 shrink-0"
                   >
-                    <Users className="w-4 h-4" />
+                    <Settings className="w-3.5 h-3.5" />
                     <span className="font-mono-nums">{activeChat.participantIds.length}</span>
                   </button>
                 )}
               </div>
 
-              {/* Scrollable WhatsApp Messages Wallpaper Area */}
-              <div className="flex-1 overflow-y-auto whatsapp-chat-bg px-3 sm:px-5 py-4 space-y-2.5">
-                {messages.length === 0 ? (
-                  <div className="h-full flex items-center justify-center">
-                    <div className="bg-white/90 backdrop-blur-md rounded-2xl px-5 py-3 text-sm text-zinc-600 shadow-sm text-center">
-                      No messages yet. Say hello to start chatting!
+              {/* Chat Canvas + Floating Input Bar */}
+              <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden whatsapp-chat-bg">
+                {/* Scrollable Messages Area (Maximized space, compact bubbles) */}
+                <div className="flex-1 overflow-y-auto px-2.5 sm:px-4 pt-2.5 pb-24 space-y-1.5">
+                  {activeChat.type === 'group' && activeChat.description && (
+                    <div className="flex justify-center pb-1">
+                      <div className="max-w-sm px-3.5 py-1.5 rounded-2xl bg-white/85 backdrop-blur-sm text-[11px] text-zinc-600 text-center shadow-xs">
+                        {activeChat.description}
+                      </div>
                     </div>
-                  </div>
-                ) : (
-                  messages.map((msg, idx) => {
-                    const isMine = msg.senderId === currentUserId;
-                    const prevMsg = idx > 0 ? messages[idx - 1] : null;
-                    const showDatePill =
-                      !prevMsg ||
-                      formatDateBadge(prevMsg.createdAtMs) !== formatDateBadge(msg.createdAtMs);
+                  )}
 
-                    return (
-                      <React.Fragment key={msg.id}>
-                        {showDatePill && (
-                          <div className="flex justify-center py-2">
-                            <span className="px-3.5 py-1 rounded-full bg-white/90 text-xs font-semibold text-zinc-600 shadow-sm font-mono-nums">
-                              {formatDateBadge(msg.createdAtMs)}
-                            </span>
-                          </div>
-                        )}
+                  {messages.length === 0 ? (
+                    <div className="h-full flex items-center justify-center">
+                      <div className="bg-white/90 backdrop-blur-md rounded-2xl px-4 py-2.5 text-sm text-zinc-600 shadow-sm text-center">
+                        No messages yet. Say hello to start chatting!
+                      </div>
+                    </div>
+                  ) : (
+                    messages.map((msg, idx) => {
+                      const isMine = msg.senderId === currentUserId;
+                      const prevMsg = idx > 0 ? messages[idx - 1] : null;
+                      const showDatePill =
+                        !prevMsg ||
+                        formatDateBadge(prevMsg.createdAtMs) !== formatDateBadge(msg.createdAtMs);
 
-                        <div
-                          className={`flex items-end gap-1.5 group ${
-                            isMine ? 'justify-end' : 'justify-start'
-                          }`}
-                        >
-                          {!isMine && activeChat.type === 'group' && (
-                            <div className="w-7 h-7 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-[10px] font-bold shrink-0 overflow-hidden mb-1">
-                              {msg.senderAvatar ? (
-                                <img
-                                  src={msg.senderAvatar}
-                                  alt={msg.senderName}
-                                  referrerPolicy="no-referrer"
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                msg.senderName.slice(0, 2).toUpperCase()
-                              )}
+                      return (
+                        <React.Fragment key={msg.id}>
+                          {showDatePill && (
+                            <div className="flex justify-center py-1">
+                              <span className="px-3 py-0.5 rounded-full bg-white/90 text-[11px] font-semibold text-zinc-600 shadow-sm font-mono-nums">
+                                {formatDateBadge(msg.createdAtMs)}
+                              </span>
                             </div>
                           )}
 
-                          <div
-                            className={`relative max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-sm ${
-                              isMine
-                                ? 'bg-[#0A0A0C] text-white rounded-br-sm'
-                                : 'bg-white text-[#0A0A0C] rounded-bl-sm'
-                            }`}
-                          >
-                            {!isMine && activeChat.type === 'group' && (
-                              <p className="text-xs font-bold text-emerald-700 mb-1">
-                                {msg.senderName}
-                              </p>
-                            )}
+                          <SwipeableChatRow
+                            message={msg}
+                            isMine={isMine}
+                            isGroup={activeChat.type === 'group'}
+                            onSwipeReply={(targetMsg) => {
+                              setEditingMessage(null);
+                              setReplyingTo(targetMsg);
+                              textInputRef.current?.focus();
+                            }}
+                            onLongPress={(targetMsg) => setContextMsg(targetMsg)}
+                            onOpenImage={(url) => setExpandedImageUrl(url)}
+                          />
+                        </React.Fragment>
+                      );
+                    })
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
 
-                            {msg.replyToSnippet && (
-                              <div
-                                className={`mb-2 rounded-xl px-2.5 py-1.5 text-xs border-l-2 ${
-                                  isMine
-                                    ? 'bg-white/10 border-emerald-400 text-white/85'
-                                    : 'bg-zinc-100 border-[#0A0A0C] text-zinc-700'
-                                }`}
-                              >
-                                <p className="font-bold truncate">{msg.replyToSender}</p>
-                                <p className="truncate opacity-85">{msg.replyToSnippet}</p>
-                              </div>
-                            )}
-
-                            {msg.type === 'image' && msg.mediaUrl && (
-                              <button
-                                type="button"
-                                onClick={() => setExpandedImageUrl(msg.mediaUrl || null)}
-                                className="block mb-1.5 rounded-xl overflow-hidden bg-black/10"
-                              >
-                                <img
-                                  src={msg.mediaUrl}
-                                  alt="Chat attachment"
-                                  referrerPolicy="no-referrer"
-                                  className="max-h-64 w-full object-cover"
-                                />
-                              </button>
-                            )}
-
-                            {msg.type === 'video' && msg.mediaUrl && (
-                              <div className="mb-1.5 rounded-xl overflow-hidden bg-black">
-                                <video
-                                  src={msg.mediaUrl}
-                                  controls
-                                  playsInline
-                                  preload="metadata"
-                                  className="max-h-64 w-full object-contain"
-                                />
-                              </div>
-                            )}
-
-                            {msg.text && (
-                              <p className="text-[15.5px] leading-snug whitespace-pre-wrap break-words">
-                                {msg.text}
-                              </p>
-                            )}
-
-                            <div
-                              className={`mt-1 flex items-center justify-end gap-1 text-[11px] font-mono-nums ${
-                                isMine ? 'text-white/70' : 'text-zinc-400'
-                              }`}
-                            >
-                              <span>{formatChatTime(msg.createdAtMs)}</span>
-                              {isMine && <CheckCheck className="w-3.5 h-3.5 text-emerald-400" />}
-                            </div>
-                          </div>
-
-                          {/* Hover / Touch Reply & Delete */}
-                          <div className="flex items-center gap-0.5 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity mb-1">
-                            <button
-                              type="button"
-                              onClick={() => setReplyingTo(msg)}
-                              aria-label="Reply"
-                              className="w-8 h-8 rounded-full bg-white/85 hover:bg-white text-zinc-700 flex items-center justify-center shadow-sm"
-                            >
-                              <Reply className="w-3.5 h-3.5" />
-                            </button>
-                            {isMine && (
-                              <button
-                                type="button"
-                                onClick={() => void handleDeleteMessage(msg)}
-                                aria-label="Delete message"
-                                className="w-8 h-8 rounded-full bg-white/85 hover:bg-white text-red-600 flex items-center justify-center shadow-sm"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </React.Fragment>
-                    );
-                  })
-                )}
-                <div ref={chatEndRef} />
-              </div>
-
-              {/* Bottom Chat Composer or Join Bar */}
-              {isParticipant ? (
-                <div className="bg-white border-t border-black/10 p-2.5 sm:p-3 space-y-2 shrink-0">
-                  {replyingTo && (
-                    <div className="flex items-center justify-between gap-2 bg-zinc-100 rounded-xl px-3 py-2 text-sm">
+                {/* Floating Chat Composer (respects onlyAdminsCanSend) */}
+                {isParticipant ? (
+                  activeChat.type === 'group' &&
+                  activeChat.onlyAdminsCanSend &&
+                  !activeChat.adminIds.includes(currentUserId) ? (
+                    <div className="absolute inset-x-0 bottom-0 z-10 px-4 pb-[max(0.85rem,env(safe-area-inset-bottom))] flex justify-center pointer-events-none">
+                      <div className="pointer-events-auto rounded-full bg-[#242529]/95 text-zinc-200 px-5 py-2.5 text-xs font-semibold flex items-center gap-2 shadow-lg border border-white/10">
+                        <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>Only group admins can send messages</span>
+                      </div>
+                    </div>
+                  ) : (
+                  <div className="absolute inset-x-0 bottom-0 z-10 pointer-events-none px-2.5 pt-2 pb-[max(0.65rem,env(safe-area-inset-bottom))] space-y-2">
+                    {(replyingTo || editingMessage) && (
+                      <div className="pointer-events-auto flex items-center justify-between gap-2 bg-[#1D1E22] text-white rounded-2xl px-3 py-2 text-xs shadow-lg border border-white/10">
                       <div className="min-w-0">
-                        <p className="font-bold text-xs text-[#0A0A0C]">
-                          Replying to {replyingTo.senderName}
+                        <p className="font-bold text-[#8E98FF]">
+                          {editingMessage
+                            ? 'Editing message'
+                            : `Replying to ${replyingTo?.senderName}`}
                         </p>
-                        <p className="text-xs text-zinc-600 truncate">
-                          {replyingTo.text || (replyingTo.type === 'video' ? 'Video' : 'Photo')}
+                        <p className="text-zinc-300 truncate">
+                          {editingMessage
+                            ? editingMessage.text
+                            : replyingTo?.text ||
+                              (replyingTo?.type === 'video'
+                                ? 'Video'
+                                : replyingTo?.type === 'audio'
+                                  ? 'Voice note'
+                                  : 'Photo')}
                         </p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => setReplyingTo(null)}
-                        className="w-8 h-8 rounded-full hover:bg-black/5 flex items-center justify-center shrink-0"
+                        onClick={() => {
+                          setReplyingTo(null);
+                          if (editingMessage) {
+                            setEditingMessage(null);
+                            setMsgText('');
+                          }
+                        }}
+                        aria-label="Cancel action"
+                        className="w-8 h-8 rounded-full hover:bg-white/10 flex items-center justify-center shrink-0"
                       >
-                        <X className="w-4 h-4" />
+                        <X className="w-4 h-4 text-zinc-300" />
                       </button>
                     </div>
                   )}
 
-                  {mediaError && (
-                    <p className="text-xs text-red-600 font-medium px-2">{mediaError}</p>
+                    {stickerTrayOpen && (
+                      <div className="pointer-events-auto flex items-center justify-between gap-1 bg-[#1D1E22] rounded-2xl px-2.5 py-2 overflow-x-auto no-scrollbar shadow-lg border border-white/10">
+                        {CHAT_QUICK_REACTIONS.map((emoji) => (
+                          <button
+                            key={emoji}
+                            type="button"
+                            onClick={() => {
+                              setMsgText((prev) => `${prev}${emoji}`);
+                              setStickerTrayOpen(false);
+                              textInputRef.current?.focus();
+                            }}
+                            className="min-w-[38px] min-h-[38px] rounded-xl hover:bg-white/10 text-xl flex items-center justify-center transition-colors shrink-0"
+                          >
+                            {emoji}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {attachMenuOpen && (
+                      <div className="pointer-events-auto grid grid-cols-3 gap-2 bg-[#1D1E22] rounded-2xl p-2 shadow-lg border border-white/10">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          imageInputRef.current?.click();
+                        }}
+                        className="min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                      >
+                        <ImageIcon className="w-4 h-4 text-[#8E98FF]" />
+                        <span>Photo</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          videoInputRef.current?.click();
+                        }}
+                        className="min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                      >
+                        <Film className="w-4 h-4 text-emerald-400" />
+                        <span>Video</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAttachMenuOpen(false);
+                          cameraInputRef.current?.click();
+                        }}
+                        className="min-h-[44px] rounded-xl bg-white/5 hover:bg-white/10 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                      >
+                        <Camera className="w-4 h-4 text-amber-400" />
+                        <span>Camera</span>
+                      </button>
+                    </div>
                   )}
 
-                  <input
-                    ref={imageInputRef}
-                    type="file"
-                    accept="image/*"
-                    onChange={(e) => void handleSendChatMedia(e, 'image')}
-                    className="hidden"
-                  />
-                  <input
-                    ref={videoInputRef}
-                    type="file"
-                    accept="video/*"
-                    onChange={(e) => void handleSendChatMedia(e, 'video')}
-                    className="hidden"
-                  />
+                    {uploadingMedia && (
+                      <div className="pointer-events-auto px-3 py-1.5 rounded-full bg-[#1D1E22]/95 flex items-center gap-2 text-xs text-zinc-200 font-mono-nums shadow-md">
+                        <div className="flex-1 h-1 bg-white/15 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-[#4F5DFF] transition-all"
+                            style={{ width: `${Math.max(8, uploadPercent)}%` }}
+                          />
+                        </div>
+                        <span>{uploadPercent}%</span>
+                      </div>
+                    )}
 
-                  <form onSubmit={handleSendText} className="flex items-center gap-1.5 sm:gap-2">
-                    <button
-                      type="button"
-                      disabled={uploadingMedia}
-                      onClick={() => imageInputRef.current?.click()}
-                      aria-label="Send photo"
-                      className="min-h-[44px] min-w-[44px] rounded-full hover:bg-zinc-100 text-zinc-700 flex items-center justify-center shrink-0 transition-colors"
-                    >
-                      <ImageIcon className="w-5 h-5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={uploadingMedia}
-                      onClick={() => videoInputRef.current?.click()}
-                      aria-label="Send video"
-                      className="min-h-[44px] min-w-[44px] rounded-full hover:bg-zinc-100 text-zinc-700 flex items-center justify-center shrink-0 transition-colors"
-                    >
-                      <Film className="w-5 h-5" />
-                    </button>
+                    {mediaError && (
+                      <p className="pointer-events-auto text-xs text-red-200 bg-red-950/90 rounded-xl font-medium px-3 py-1.5 shadow-md">
+                        {mediaError}
+                      </p>
+                    )}
 
                     <input
-                      type="text"
-                      value={msgText}
-                      onChange={(e) => setMsgText(e.target.value)}
-                      maxLength={VALIDATION_LIMITS.CHAT_MSG_MAX}
-                      placeholder="Message..."
-                      className="flex-1 min-h-[46px] rounded-full bg-zinc-100 px-4 text-base text-[#0A0A0C] placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                      ref={cameraInputRef}
+                      type="file"
+                      accept="image/*"
+                      capture="environment"
+                      onChange={(e) => void handleSendChatMedia(e, 'image')}
+                      className="hidden"
+                    />
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => void handleSendChatMedia(e, 'image')}
+                      className="hidden"
+                    />
+                    <input
+                      ref={videoInputRef}
+                      type="file"
+                      accept="video/*"
+                      onChange={(e) => void handleSendChatMedia(e, 'video')}
+                      className="hidden"
                     />
 
-                    <button
-                      type="submit"
-                      disabled={sendingMsg || uploadingMedia || !msgText.trim()}
-                      aria-label="Send message"
-                      className="min-h-[46px] min-w-[46px] rounded-full bg-[#0A0A0C] text-white flex items-center justify-center hover:bg-zinc-800 disabled:opacity-40 transition-colors shrink-0"
+                    {/* Floating Dark Pill Input Bar (Camera | Message... | Mic | Gallery | Sticker | Plus) */}
+                    <form
+                      onSubmit={handleSendText}
+                      className="pointer-events-auto bg-[#242529] rounded-full p-1.5 flex items-center gap-1 shadow-[0_8px_24px_rgba(0,0,0,0.34)] border border-white/10"
                     >
-                      <Send className="w-4 h-4" />
+                    <button
+                      type="button"
+                      disabled={uploadingMedia || recordingAudio}
+                      onClick={() => cameraInputRef.current?.click()}
+                      aria-label="Open camera"
+                      className="w-10 h-10 rounded-full bg-[#4F5DFF] hover:bg-[#404EEB] text-white flex items-center justify-center shrink-0 transition-colors disabled:opacity-50"
+                    >
+                      <Camera className="w-[19px] h-[19px]" />
                     </button>
-                  </form>
-                </div>
-              ) : (
-                <div className="bg-white border-t border-black/10 p-4 text-center">
-                  <button
-                    type="button"
-                    disabled={busyAction}
-                    onClick={() => void handleJoinPublicGroup(activeChat)}
-                    className="min-h-[46px] px-7 rounded-full bg-[#0A0A0C] text-white text-base font-bold hover:bg-zinc-800 transition-colors"
-                  >
-                    {busyAction ? 'Joining...' : 'Join Group to Chat'}
-                  </button>
-                </div>
-              )}
+
+                    {recordingAudio ? (
+                      <>
+                        <div className="flex-1 min-w-0 px-2 flex items-center gap-2 text-white">
+                          <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0" />
+                          <span className="text-sm font-medium truncate">Recording</span>
+                          <span className="text-xs text-zinc-300 font-mono-nums ml-auto">
+                            {formatRecordingTimer(recordingSeconds)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleStopVoiceNote(true)}
+                          aria-label="Cancel voice recording"
+                          className="w-10 h-10 rounded-full text-zinc-300 hover:text-white flex items-center justify-center shrink-0"
+                        >
+                          <X className="w-5 h-5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleStopVoiceNote(false)}
+                          aria-label="Send voice note"
+                          className="w-10 h-10 rounded-full bg-[#4F5DFF] hover:bg-[#404EEB] text-white flex items-center justify-center shrink-0"
+                        >
+                          <Send className="w-[18px] h-[18px]" />
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <input
+                          ref={textInputRef}
+                          type="text"
+                          value={msgText}
+                          onChange={(e) => setMsgText(e.target.value)}
+                          maxLength={VALIDATION_LIMITS.CHAT_MSG_MAX}
+                          placeholder={editingMessage ? 'Edit message...' : 'Message...'}
+                          className="flex-1 min-w-0 bg-transparent px-2.5 py-2 text-[15px] text-white placeholder:text-zinc-400 focus:outline-none"
+                        />
+
+                        {msgText.trim() || editingMessage ? (
+                          <button
+                            type="submit"
+                            disabled={sendingMsg || uploadingMedia || !msgText.trim()}
+                            aria-label={editingMessage ? 'Save edited message' : 'Send message'}
+                            className="w-10 h-10 rounded-full bg-[#4F5DFF] hover:bg-[#404EEB] text-white flex items-center justify-center disabled:opacity-40 transition-colors shrink-0"
+                          >
+                            {editingMessage ? (
+                              <Check className="w-[18px] h-[18px]" />
+                            ) : (
+                              <Send className="w-[18px] h-[18px]" />
+                            )}
+                          </button>
+                        ) : (
+                          <div className="flex items-center shrink-0">
+                            <button
+                              type="button"
+                              disabled={uploadingMedia}
+                              onClick={() => void handleStartVoiceNote()}
+                              aria-label="Record voice note"
+                              className="w-10 h-10 rounded-full text-white hover:bg-white/10 flex items-center justify-center transition-colors disabled:opacity-40"
+                            >
+                              <Mic className="w-[20px] h-[20px]" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={uploadingMedia}
+                              onClick={() => imageInputRef.current?.click()}
+                              aria-label="Send photo from gallery"
+                              className="w-10 h-10 rounded-full text-white hover:bg-white/10 flex items-center justify-center transition-colors disabled:opacity-40"
+                            >
+                              <ImageIcon className="w-[20px] h-[20px]" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAttachMenuOpen(false);
+                                setStickerTrayOpen((v) => !v);
+                              }}
+                              aria-label="Emojis and reactions"
+                              className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors ${
+                                stickerTrayOpen
+                                  ? 'bg-white/15 text-[#8E98FF]'
+                                  : 'text-white hover:bg-white/10'
+                              }`}
+                            >
+                              <Sticker className="w-[20px] h-[20px]" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={uploadingMedia}
+                              onClick={() => {
+                                setStickerTrayOpen(false);
+                                setAttachMenuOpen((v) => !v);
+                              }}
+                              aria-label="More attachments"
+                              className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors disabled:opacity-40 ${
+                                attachMenuOpen
+                                  ? 'bg-white/15 text-[#8E98FF]'
+                                  : 'text-white hover:bg-white/10'
+                              }`}
+                            >
+                              <CirclePlus className="w-[20px] h-[20px]" />
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                    </form>
+                  </div>
+                  )
+                ) : (
+                  <div className="absolute inset-x-0 bottom-0 z-10 px-4 pb-[max(0.85rem,env(safe-area-inset-bottom))] flex justify-center pointer-events-none">
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => void handleJoinPublicGroup(activeChat)}
+                      className="pointer-events-auto min-h-[46px] px-7 rounded-full bg-[#0A0A0C] text-white text-base font-bold hover:bg-zinc-800 shadow-lg transition-colors"
+                    >
+                      {busyAction ? 'Joining...' : 'Join Group to Chat'}
+                    </button>
+                  </div>
+                )}
+              </div>
             </>
           ) : (
             <div className="flex-1 whatsapp-chat-bg flex flex-col items-center justify-center p-8 text-center">
@@ -1328,7 +2191,7 @@ export function CommunityView({
                 </button>
               </div>
 
-              <div className="py-3">
+              <div className="py-3 space-y-2">
                 <input
                   type="text"
                   value={dmSearch}
@@ -1336,6 +2199,11 @@ export function CommunityView({
                   placeholder="Search gamer name or @handle..."
                   className="w-full min-h-[44px] rounded-full bg-zinc-100 px-4 text-base focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
                 />
+                {dmNotice && (
+                  <p className="text-xs font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                    {dmNotice}
+                  </p>
+                )}
               </div>
 
               <div className="flex-1 overflow-y-auto divide-y divide-black/5">
@@ -1349,37 +2217,46 @@ export function CommunityView({
                       u.handle.toLowerCase().includes(q)
                     );
                   })
-                  .map((gamer) => (
-                    <button
-                      key={gamer.uid}
-                      type="button"
-                      disabled={creatingChat}
-                      onClick={() => void handleOpenOrCreateDirectChat(gamer)}
-                      className="w-full py-3 px-2 flex items-center gap-3 hover:bg-zinc-50 text-left"
-                    >
-                      <div className="w-11 h-11 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-sm font-bold shrink-0 overflow-hidden">
-                        {gamer.avatarUrl ? (
-                          <img
-                            src={gamer.avatarUrl}
-                            alt={gamer.displayName}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : (
-                          gamer.displayName.slice(0, 2).toUpperCase()
+                  .map((gamer) => {
+                    const isMutual = followingIds.has(gamer.uid) && followerIds.has(gamer.uid);
+                    const restricted = gamer.dmPrivacy === 'mutuals' && !isMutual;
+                    return (
+                      <button
+                        key={gamer.uid}
+                        type="button"
+                        disabled={creatingChat}
+                        onClick={() => void handleOpenOrCreateDirectChat(gamer)}
+                        className="w-full py-3 px-2 flex items-center gap-3 hover:bg-zinc-50 text-left"
+                      >
+                        <div className="w-11 h-11 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-sm font-bold shrink-0 overflow-hidden">
+                          {gamer.avatarUrl ? (
+                            <img
+                              src={gamer.avatarUrl}
+                              alt={gamer.displayName}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            gamer.displayName.slice(0, 2).toUpperCase()
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="font-display text-base font-bold text-[#0A0A0C] truncate">
+                            {gamer.displayName}
+                          </p>
+                          <p className="text-sm text-zinc-500 truncate">
+                            @{gamer.handle}
+                            {gamer.favoriteGame ? ` · ${gamer.favoriteGame}` : ''}
+                          </p>
+                        </div>
+                        {restricted && (
+                          <span className="text-[11px] font-semibold text-zinc-500 bg-zinc-100 px-2.5 py-1 rounded-full shrink-0">
+                            Mutuals only
+                          </span>
                         )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="font-display text-base font-bold text-[#0A0A0C] truncate">
-                          {gamer.displayName}
-                        </p>
-                        <p className="text-sm text-zinc-500 truncate">
-                          @{gamer.handle}
-                          {gamer.favoriteGame ? ` · ${gamer.favoriteGame}` : ''}
-                        </p>
-                      </div>
-                    </button>
-                  ))}
+                      </button>
+                    );
+                  })}
 
                 {directory.filter((u) => u.uid !== currentUserId).length === 0 && (
                   <p className="text-sm text-zinc-500 text-center py-8">
@@ -1459,6 +2336,17 @@ export function CommunityView({
                   />
                 </div>
 
+                <div>
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={groupDescription}
+                    onChange={(e) => setGroupDescription(e.target.value)}
+                    placeholder="Group description (optional)"
+                    className="w-full min-h-[42px] rounded-2xl bg-zinc-100 px-4 text-sm focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                  />
+                </div>
+
                 <label className="flex items-center justify-between rounded-2xl bg-zinc-50 border border-black/10 px-4 py-3 cursor-pointer">
                   <div>
                     <p className="text-sm font-bold text-[#0A0A0C]">Public Group</p>
@@ -1525,116 +2413,375 @@ export function CommunityView({
         )}
       </AnimatePresence>
 
-      {/* Modal: Group Members & Info */}
+      {/* Modal: WhatsApp-Style Group Info, Permissions & Member Settings */}
       <AnimatePresence>
-        {groupInfoOpen && activeChat && activeChat.type === 'group' && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          >
+        {groupInfoOpen && activeChat && activeChat.type === 'group' && (() => {
+          const isGroupAdmin = activeChat.adminIds.includes(currentUserId);
+          const canEditInfo = isGroupAdmin || !activeChat.onlyAdminsCanEditInfo;
+
+          return (
             <motion.div
-              initial={{ y: 40, opacity: 0 }}
-              animate={{ y: 0, opacity: 1 }}
-              exit={{ y: 40, opacity: 0 }}
-              className="w-full sm:max-w-md max-h-[82dvh] flex flex-col bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl space-y-4"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
             >
-              <div className="flex items-center justify-between border-b border-black/10 pb-3">
-                <div>
-                  <h2 className="font-display text-xl font-bold text-[#0A0A0C]">
-                    {activeChat.name}
-                  </h2>
-                  <p className="text-xs text-zinc-500 font-mono-nums">
-                    {activeChat.participantIds.length} participants
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setGroupInfoOpen(false)}
-                  aria-label="Close"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-black/5"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto space-y-4">
-                <div className="divide-y divide-black/5">
-                  {chatMembers.map((m) => (
-                    <div key={m.userId} className="py-2.5 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-10 h-10 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
-                          {m.avatarUrl ? (
-                            <img
-                              src={m.avatarUrl}
-                              alt={m.displayName}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            m.displayName.slice(0, 2).toUpperCase()
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="text-sm font-bold text-[#0A0A0C] truncate">
-                            {m.displayName}
-                          </p>
-                          <p className="text-xs text-zinc-500 truncate">@{m.handle}</p>
-                        </div>
-                      </div>
-                      <span className="text-xs font-semibold text-zinc-500 capitalize">
-                        {m.role}
-                      </span>
+              <motion.div
+                initial={{ y: 40, opacity: 0 }}
+                animate={{ y: 0, opacity: 1 }}
+                exit={{ y: 40, opacity: 0 }}
+                className="w-full sm:max-w-lg max-h-[88dvh] flex flex-col bg-white rounded-t-3xl sm:rounded-3xl p-5 shadow-2xl space-y-4"
+              >
+                <div className="flex items-center justify-between border-b border-black/10 pb-3 shrink-0">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <input
+                      ref={editGroupAvatarInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => void handleUpdateGroupIcon(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={!canEditInfo || busyAction}
+                      onClick={() => editGroupAvatarInputRef.current?.click()}
+                      aria-label="Change group icon"
+                      className="relative w-12 h-12 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center overflow-hidden shrink-0"
+                    >
+                      {activeChat.avatarUrl ? (
+                        <img
+                          src={activeChat.avatarUrl}
+                          alt={activeChat.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <Users className="w-5 h-5" />
+                      )}
+                      {canEditInfo && (
+                        <span className="absolute inset-0 bg-black/35 opacity-0 hover:opacity-100 flex items-center justify-center transition-opacity">
+                          <Camera className="w-4 h-4 text-white" />
+                        </span>
+                      )}
+                    </button>
+                    <div className="min-w-0">
+                      <h2 className="font-display text-lg font-bold text-[#0A0A0C] truncate">
+                        {activeChat.name}
+                      </h2>
+                      <p className="text-xs text-zinc-500 font-mono-nums">
+                        {activeChat.participantIds.length} participants ·{' '}
+                        {activeChat.isPublicGroup ? 'Public' : 'Private'}
+                      </p>
                     </div>
-                  ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setGroupInfoOpen(false)}
+                    aria-label="Close"
+                    className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-full hover:bg-black/5 shrink-0"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
                 </div>
 
-                {activeChat.adminIds.includes(currentUserId) &&
-                  directory.some((u) => !activeChat.participantIds.includes(u.uid)) && (
-                    <div className="space-y-2 pt-2 border-t border-black/10">
-                      <p className="text-xs font-bold text-zinc-500">Add Gamer to Group</p>
-                      <div className="space-y-1.5">
-                        {directory
-                          .filter((u) => !activeChat.participantIds.includes(u.uid))
-                          .slice(0, 8)
-                          .map((u) => (
-                            <div
-                              key={u.uid}
-                              className="flex items-center justify-between py-1.5"
-                            >
-                              <span className="text-sm text-[#0A0A0C] truncate">
-                                {u.displayName} (@{u.handle})
-                              </span>
-                              <button
-                                type="button"
-                                disabled={busyAction}
-                                onClick={() => void handleAddGroupMember(activeChat, u)}
-                                className="min-h-[34px] px-3 rounded-full bg-zinc-100 hover:bg-zinc-200 text-xs font-bold flex items-center gap-1"
-                              >
-                                <UserPlus className="w-3.5 h-3.5" />
-                                <span>Add</span>
-                              </button>
-                            </div>
-                          ))}
+                {groupSettingsNotice && (
+                  <p className="text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2 shrink-0">
+                    {groupSettingsNotice}
+                  </p>
+                )}
+
+                <div className="flex-1 overflow-y-auto space-y-5 pr-0.5">
+                  {/* Group Name & Description */}
+                  {canEditInfo ? (
+                    <form onSubmit={(e) => void handleSaveGroupInfo(e)} className="space-y-2.5 bg-zinc-50 border border-black/10 rounded-2xl p-3.5">
+                      <p className="text-xs font-bold uppercase tracking-wider text-zinc-500">
+                        Group Info
+                      </p>
+                      <input
+                        type="text"
+                        required
+                        maxLength={VALIDATION_LIMITS.CHAT_NAME_MAX}
+                        value={editGroupName}
+                        onChange={(e) => setEditGroupName(e.target.value)}
+                        placeholder="Group name"
+                        className="w-full min-h-[42px] rounded-xl bg-white border border-black/10 px-3 text-sm font-semibold text-[#0A0A0C]"
+                      />
+                      <textarea
+                        rows={2}
+                        maxLength={300}
+                        value={editGroupDesc}
+                        onChange={(e) => setEditGroupDesc(e.target.value)}
+                        placeholder="Add group description or rules..."
+                        className="w-full rounded-xl bg-white border border-black/10 p-3 text-xs text-[#0A0A0C]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={busyAction || !editGroupName.trim()}
+                        className="min-h-[38px] px-4 rounded-full bg-[#0A0A0C] text-white text-xs font-bold hover:bg-zinc-800 disabled:opacity-50"
+                      >
+                        Save Group Info
+                      </button>
+                    </form>
+                  ) : (
+                    activeChat.description && (
+                      <div className="bg-zinc-50 border border-black/10 rounded-2xl p-3.5 space-y-1">
+                        <p className="text-xs font-bold uppercase tracking-wider text-zinc-500">
+                          Description
+                        </p>
+                        <p className="text-sm text-zinc-700">{activeChat.description}</p>
                       </div>
+                    )
+                  )}
+
+                  {/* WhatsApp Group Permissions (Admins Only) */}
+                  {isGroupAdmin && (
+                    <div className="space-y-2 bg-zinc-50 border border-black/10 rounded-2xl p-3.5">
+                      <p className="text-xs font-bold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
+                        <Shield className="w-3.5 h-3.5" />
+                        <span>Group Permissions</span>
+                      </p>
+
+                      <label className="flex items-center justify-between py-2 cursor-pointer">
+                        <div className="pr-3">
+                          <p className="text-sm font-semibold text-[#0A0A0C]">
+                            Only Admins Can Send Messages
+                          </p>
+                          <p className="text-xs text-zinc-500">
+                            Members can read messages, admins broadcast updates
+                          </p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          disabled={busyAction}
+                          checked={Boolean(activeChat.onlyAdminsCanSend)}
+                          onChange={(e) =>
+                            void handleToggleGroupSetting('onlyAdminsCanSend', e.target.checked)
+                          }
+                          className="w-4 h-4 accent-[#0A0A0C] shrink-0"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between py-2 border-t border-black/5 cursor-pointer">
+                        <div className="pr-3">
+                          <p className="text-sm font-semibold text-[#0A0A0C]">
+                            Only Admins Can Edit Group Info
+                          </p>
+                          <p className="text-xs text-zinc-500">
+                            Restrict changing name, icon, and description
+                          </p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          disabled={busyAction}
+                          checked={Boolean(activeChat.onlyAdminsCanEditInfo)}
+                          onChange={(e) =>
+                            void handleToggleGroupSetting('onlyAdminsCanEditInfo', e.target.checked)
+                          }
+                          className="w-4 h-4 accent-[#0A0A0C] shrink-0"
+                        />
+                      </label>
+
+                      <label className="flex items-center justify-between py-2 border-t border-black/5 cursor-pointer">
+                        <div className="pr-3">
+                          <p className="text-sm font-semibold text-[#0A0A0C] flex items-center gap-1.5">
+                            <Globe className="w-3.5 h-3.5 text-zinc-500" />
+                            <span>Public Group Discovery</span>
+                          </p>
+                          <p className="text-xs text-zinc-500">
+                            List this group in Public Groups for anyone to join
+                          </p>
+                        </div>
+                        <input
+                          type="checkbox"
+                          disabled={busyAction}
+                          checked={activeChat.isPublicGroup}
+                          onChange={(e) =>
+                            void handleToggleGroupSetting('isPublicGroup', e.target.checked)
+                          }
+                          className="w-4 h-4 accent-[#0A0A0C] shrink-0"
+                        />
+                      </label>
                     </div>
                   )}
-              </div>
 
-              {activeChat.createdBy !== currentUserId && isParticipant && (
-                <button
-                  type="button"
-                  disabled={busyAction}
-                  onClick={() => void handleLeaveGroup(activeChat)}
-                  className="w-full min-h-[46px] rounded-full bg-red-50 text-red-700 text-sm font-bold hover:bg-red-100"
-                >
-                  Leave Group
-                </button>
-              )}
+                  {/* Invite Code Section */}
+                  {isGroupAdmin && (
+                    <div className="space-y-2.5 bg-zinc-50 border border-black/10 rounded-2xl p-3.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
+                          <Link2 className="w-3.5 h-3.5" />
+                          <span>Invite via Code</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          disabled={busyAction}
+                          checked={Boolean(activeChat.inviteLinkEnabled)}
+                          onChange={(e) =>
+                            void handleToggleGroupSetting('inviteLinkEnabled', e.target.checked)
+                          }
+                          aria-label="Enable invite code"
+                          className="w-4 h-4 accent-[#0A0A0C]"
+                        />
+                      </div>
+
+                      {activeChat.inviteLinkEnabled && activeChat.inviteCode && (
+                        <div className="flex items-center justify-between gap-2 bg-white border border-black/10 rounded-xl px-3 py-2">
+                          <span className="font-mono-nums text-sm font-bold tracking-wider text-[#0A0A0C]">
+                            {activeChat.inviteCode}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                                  void navigator.clipboard.writeText(activeChat.inviteCode || '');
+                                  setInviteCopied(true);
+                                  window.setTimeout(() => setInviteCopied(false), 1800);
+                                }
+                              }}
+                              className="min-h-[32px] px-2.5 rounded-full bg-zinc-100 hover:bg-zinc-200 text-xs font-bold flex items-center gap-1"
+                            >
+                              {inviteCopied ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>{inviteCopied ? 'Copied' : 'Copy'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyAction}
+                              onClick={() => void handleResetInviteCode()}
+                              aria-label="Reset invite code"
+                              className="min-h-[32px] min-w-[32px] rounded-full bg-zinc-100 hover:bg-zinc-200 flex items-center justify-center"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Members List + Admin Promote/Demote/Remove */}
+                  <div className="space-y-1.5">
+                    <p className="text-xs font-bold uppercase tracking-wider text-zinc-500">
+                      Members ({chatMembers.length || activeChat.participantIds.length})
+                    </p>
+                    <div className="divide-y divide-black/5">
+                      {chatMembers.map((m) => {
+                        const memberIsCreator = m.userId === activeChat.createdBy;
+                        const memberIsAdmin = activeChat.adminIds.includes(m.userId);
+                        const canManageMember =
+                          isGroupAdmin && !memberIsCreator && m.userId !== currentUserId;
+
+                        return (
+                          <div
+                            key={m.userId}
+                            className="py-2.5 flex items-center justify-between gap-2.5"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="w-10 h-10 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
+                                {m.avatarUrl ? (
+                                  <img
+                                    src={m.avatarUrl}
+                                    alt={m.displayName}
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  m.displayName.slice(0, 2).toUpperCase()
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-sm font-bold text-[#0A0A0C] truncate">
+                                  {m.displayName}
+                                </p>
+                                <p className="text-xs text-zinc-500 truncate">
+                                  @{m.handle} ·{' '}
+                                  {memberIsCreator
+                                    ? 'Owner'
+                                    : memberIsAdmin
+                                      ? 'Admin'
+                                      : 'Member'}
+                                </p>
+                              </div>
+                            </div>
+
+                            {canManageMember && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={() => void handleToggleMemberAdmin(activeChat, m)}
+                                  title={memberIsAdmin ? 'Dismiss admin' : 'Make group admin'}
+                                  className="min-h-[34px] px-2.5 rounded-full bg-zinc-100 hover:bg-zinc-200 text-[11px] font-bold text-[#0A0A0C] flex items-center gap-1"
+                                >
+                                  <ShieldCheck className="w-3.5 h-3.5" />
+                                  <span>{memberIsAdmin ? 'Dismiss' : 'Admin'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={() => void handleRemoveGroupMember(activeChat, m)}
+                                  aria-label={`Remove ${m.displayName}`}
+                                  className="min-h-[34px] min-w-[34px] rounded-full bg-red-50 hover:bg-red-100 text-red-600 flex items-center justify-center"
+                                >
+                                  <UserMinus className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {isGroupAdmin &&
+                    directory.some((u) => !activeChat.participantIds.includes(u.uid)) && (
+                      <div className="space-y-2 pt-2 border-t border-black/10">
+                        <p className="text-xs font-bold text-zinc-500">Add Gamer to Group</p>
+                        <div className="space-y-1.5">
+                          {directory
+                            .filter((u) => !activeChat.participantIds.includes(u.uid))
+                            .slice(0, 8)
+                            .map((u) => (
+                              <div
+                                key={u.uid}
+                                className="flex items-center justify-between py-1.5"
+                              >
+                                <span className="text-sm text-[#0A0A0C] truncate">
+                                  {u.displayName} (@{u.handle})
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={busyAction}
+                                  onClick={() => void handleAddGroupMember(activeChat, u)}
+                                  className="min-h-[34px] px-3 rounded-full bg-zinc-100 hover:bg-zinc-200 text-xs font-bold flex items-center gap-1"
+                                >
+                                  <UserPlus className="w-3.5 h-3.5" />
+                                  <span>Add</span>
+                                </button>
+                              </div>
+                            ))}
+                        </div>
+                      </div>
+                    )}
+                </div>
+
+                {activeChat.createdBy !== currentUserId && isParticipant && (
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() => void handleLeaveGroup(activeChat)}
+                    className="w-full min-h-[46px] rounded-full bg-red-50 text-red-700 text-sm font-bold hover:bg-red-100 shrink-0"
+                  >
+                    Leave Group
+                  </button>
+                )}
+              </motion.div>
             </motion.div>
-          </motion.div>
-        )}
+          );
+        })()}
       </AnimatePresence>
 
       {/* Lightbox for Chat Photos */}
@@ -1645,7 +2792,7 @@ export function CommunityView({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             onClick={() => setExpandedImageUrl(null)}
-            className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4"
+            className="fixed inset-0 z-[60] bg-black/90 flex items-center justify-center p-4"
           >
             <img
               src={expandedImageUrl}
@@ -1653,6 +2800,116 @@ export function CommunityView({
               referrerPolicy="no-referrer"
               className="max-w-full max-h-full object-contain rounded-xl"
             />
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Long-Press Message Action Sheet */}
+      <AnimatePresence>
+        {contextMsg && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setContextMsg(null)}
+            className="fixed inset-0 z-[60] bg-black/50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <motion.div
+              initial={{ y: 40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: 40, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:max-w-sm bg-white rounded-t-3xl sm:rounded-3xl p-4 shadow-2xl space-y-2"
+            >
+              <div className="px-2 pb-2 border-b border-black/10">
+                <p className="text-xs font-bold text-[#0A0A0C] truncate">
+                  {contextMsg.senderName}
+                </p>
+                <p className="text-xs text-zinc-500 truncate mt-0.5">
+                  {contextMsg.text ||
+                    (contextMsg.type === 'video'
+                      ? 'Video clip'
+                      : contextMsg.type === 'audio'
+                        ? 'Voice note'
+                        : 'Photo')}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const target = contextMsg;
+                  setContextMsg(null);
+                  setEditingMessage(null);
+                  setReplyingTo(target);
+                  textInputRef.current?.focus();
+                }}
+                className="w-full min-h-[46px] px-3 rounded-2xl hover:bg-zinc-100 text-[#0A0A0C] text-sm font-semibold flex items-center gap-3"
+              >
+                <Reply className="w-4 h-4 text-zinc-600" />
+                <span>Reply</span>
+              </button>
+
+              {contextMsg.text && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const txt = contextMsg.text;
+                    setContextMsg(null);
+                    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+                      void navigator.clipboard.writeText(txt);
+                    }
+                  }}
+                  className="w-full min-h-[46px] px-3 rounded-2xl hover:bg-zinc-100 text-[#0A0A0C] text-sm font-semibold flex items-center gap-3"
+                >
+                  <Copy className="w-4 h-4 text-zinc-600" />
+                  <span>Copy text</span>
+                </button>
+              )}
+
+              {contextMsg.senderId === currentUserId && contextMsg.type === 'text' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = contextMsg;
+                    setContextMsg(null);
+                    setReplyingTo(null);
+                    setEditingMessage(target);
+                    setMsgText(target.text);
+                    textInputRef.current?.focus();
+                  }}
+                  className="w-full min-h-[46px] px-3 rounded-2xl hover:bg-zinc-100 text-[#0A0A0C] text-sm font-semibold flex items-center gap-3"
+                >
+                  <Pencil className="w-4 h-4 text-[#4F5DFF]" />
+                  <span>Edit message</span>
+                </button>
+              )}
+
+              {(contextMsg.senderId === currentUserId ||
+                (activeChat?.type === 'group' &&
+                  activeChat.adminIds.includes(currentUserId))) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = contextMsg;
+                    setContextMsg(null);
+                    void handleDeleteMessage(target);
+                  }}
+                  className="w-full min-h-[46px] px-3 rounded-2xl hover:bg-red-50 text-red-600 text-sm font-semibold flex items-center gap-3"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Delete message</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setContextMsg(null)}
+                className="w-full min-h-[44px] rounded-2xl bg-zinc-100 hover:bg-zinc-200 text-zinc-700 text-sm font-semibold"
+              >
+                Cancel
+              </button>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
