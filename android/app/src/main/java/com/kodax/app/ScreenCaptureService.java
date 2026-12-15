@@ -111,6 +111,7 @@ public class ScreenCaptureService extends Service {
         return START_NOT_STICKY;
     }
 
+    @SuppressWarnings("deprecation")
     private void startProjection(int resultCode, Intent resultData) {
         releaseProjectionResources();
         stopped = false;
@@ -144,11 +145,8 @@ public class ScreenCaptureService extends Service {
         DisplayMetrics metrics = new DisplayMetrics();
         WindowManager windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         if (windowManager != null) {
-            @SuppressWarnings("deprecation")
             android.view.Display display = windowManager.getDefaultDisplay();
             if (display != null) {
-                @SuppressWarnings("deprecation")
-                DisplayMetrics ignored = metrics;
                 display.getRealMetrics(metrics);
             }
         }

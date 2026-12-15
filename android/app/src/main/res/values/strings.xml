@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Kodax</string>
+    <string name="title_activity_main">Kodax</string>
+    <string name="package_name">com.kodax.app</string>
+    <string name="custom_url_scheme">com.kodax.app</string>
+</resources>

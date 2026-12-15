@@ -13,6 +13,12 @@ import {
 } from 'lucide-react';
 import { auth } from '../firebase';
 import { StreamSource } from '../types';
+import { apiUrl } from '../utils/api';
+import {
+  isNativeAndroidScreenShareSupported,
+  NativeScreenShareSession,
+  startNativeScreenShareSession,
+} from '../utils/nativeScreenShare';
 
 interface ZegoLiveStageProps {
   roomId: string;
@@ -41,6 +47,7 @@ export function ZegoLiveStage({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const engineRef = useRef<ZegoExpressEngine | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const nativeScreenSessionRef = useRef<NativeScreenShareSession | null>(null);
   const publishedStreamIdRef = useRef<string | null>(null);
   const playingStreamIdRef = useRef<string | null>(null);
 
@@ -72,16 +79,26 @@ export function ZegoLiveStage({
     const cleanupEngine = async () => {
       const zg = engineRef.current;
       const localStream = localStreamRef.current;
+      const nativeSession = nativeScreenSessionRef.current;
       const pubId = publishedStreamIdRef.current;
       const playId = playingStreamIdRef.current;
 
       publishedStreamIdRef.current = null;
       playingStreamIdRef.current = null;
       localStreamRef.current = null;
+      nativeScreenSessionRef.current = null;
       engineRef.current = null;
 
       if (videoRef.current) {
         videoRef.current.srcObject = null;
+      }
+
+      if (nativeSession) {
+        try {
+          await nativeSession.stop();
+        } catch {
+          // Ignore native screen share cleanup error
+        }
       }
 
       if (zg) {
@@ -125,7 +142,7 @@ export function ZegoLiveStage({
 
       try {
         const idToken = await user.getIdToken();
-        const res = await fetch('/api/zego/token', {
+        const res = await fetch(apiUrl('/api/zego/token'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -251,29 +268,67 @@ export function ZegoLiveStage({
           let audioOnlyFallback = false;
 
           if (activeSource === 'screen') {
-            try {
-              localStream = await zg.createStream({
-                screen: {
-                  audio: !initialMuted,
-                  videoQuality: 2,
-                },
-              });
-            } catch {
+            if (isNativeAndroidScreenShareSupported()) {
               try {
+                const session = await startNativeScreenShareSession({
+                  includeAudio: !initialMuted,
+                  onEnded: () => {
+                    if (!cancelled) {
+                      setDevicePrompt('Screen sharing stopped. Tap Retry or switch to camera.');
+                      setHasActiveVideo(false);
+                    }
+                  },
+                });
+                if (cancelled) {
+                  await session.stop();
+                  return;
+                }
+                nativeScreenSessionRef.current = session;
                 localStream = await zg.createStream({
-                  screen: {
-                    audio: false,
-                    videoQuality: 2,
+                  custom: {
+                    source: session.stream,
+                    bitrate: 1500,
+                    videoOptimizationMode: 'motion',
                   },
                 });
               } catch {
+                if (nativeScreenSessionRef.current) {
+                  await nativeScreenSessionRef.current.stop();
+                  nativeScreenSessionRef.current = null;
+                }
                 if (!cancelled) {
                   setDevicePrompt(
-                    'Screen sharing was cancelled or is unavailable on this browser. Allow screen capture or switch to camera.'
+                    'Screen sharing permission was declined or cancelled. Tap Retry Screen Share to allow recording your screen, or switch to camera.'
                   );
                   onStatusChangeRef.current?.('connected');
                 }
                 return;
+              }
+            } else {
+              try {
+                localStream = await zg.createStream({
+                  screen: {
+                    audio: !initialMuted,
+                    videoQuality: 2,
+                  },
+                });
+              } catch {
+                try {
+                  localStream = await zg.createStream({
+                    screen: {
+                      audio: false,
+                      videoQuality: 2,
+                    },
+                  });
+                } catch {
+                  if (!cancelled) {
+                    setDevicePrompt(
+                      'Screen sharing was cancelled or is unavailable on this browser. Allow screen capture or switch to camera.'
+                    );
+                    onStatusChangeRef.current?.('connected');
+                  }
+                  return;
+                }
               }
             }
           } else {

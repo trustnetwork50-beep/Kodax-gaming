@@ -1,4 +1,5 @@
 import { auth } from '../firebase';
+import { apiUrl } from './api';
 
 export type CloudinaryFolder = 'kodax/posts' | 'kodax/profiles' | 'kodax/chats';
 export type CloudinaryResourceType = 'image' | 'video' | 'auto';
@@ -30,7 +31,7 @@ export async function getIntegrationStatus(forceRefresh = false): Promise<Server
   if (cachedStatus && !forceRefresh) return cachedStatus;
   if (statusPromise && !forceRefresh) return statusPromise;
 
-  statusPromise = fetch('/api/config/status')
+  statusPromise = fetch(apiUrl('/api/config/status'))
     .then(async (res) => {
       if (!res.ok) {
         throw new Error('Unable to check service status.');
@@ -175,7 +176,7 @@ export async function uploadToCloudinary(
   const maxDim = options.folder === 'kodax/profiles' ? 960 : 1280;
 
   const [signRes, payloadBlob] = await Promise.all([
-    fetch('/api/cloudinary/sign', {
+    fetch(apiUrl('/api/cloudinary/sign'), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',

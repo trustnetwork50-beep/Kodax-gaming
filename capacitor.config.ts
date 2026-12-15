@@ -1,0 +1,27 @@
+import type { CapacitorConfig } from '@capacitor/cli';
+
+const config: CapacitorConfig = {
+  appId: 'com.kodax.app',
+  appName: 'Kodax',
+  webDir: 'dist',
+  server: {
+    androidScheme: 'https',
+    allowNavigation: [
+      '*.firebaseapp.com',
+      '*.googleapis.com',
+      'accounts.google.com',
+      '*.google.com',
+      'res.cloudinary.com',
+      'api.cloudinary.com',
+      '*.zegocloud.com',
+      '*.zego.im',
+      '*.run.app',
+    ],
+  },
+  android: {
+    captureInput: true,
+    allowMixedContent: false,
+  },
+};
+
+export default config;

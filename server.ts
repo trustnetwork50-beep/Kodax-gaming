@@ -160,6 +160,31 @@ async function startServer(): Promise<void> {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
+  const configuredAppUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const origin = (req.headers.origin || '').trim();
+    const isAllowedNativeOrAppOrigin =
+      origin === 'https://localhost' ||
+      origin === 'http://localhost' ||
+      origin === 'capacitor://localhost' ||
+      /^https:\/\/[a-z0-9-]+--[a-z0-9-]+\.run\.app$/i.test(origin) ||
+      /^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(origin) ||
+      (configuredAppUrl !== '' && origin === configuredAppUrl);
+
+    if (origin && isAllowedNativeOrAppOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.get('/api/config/status', (_req: Request, res: Response) => {
     const cloudName = (process.env.CLOUDINARY_CLOUD_NAME || '').trim();
     const apiKey = (process.env.CLOUDINARY_API_KEY || '').trim();
