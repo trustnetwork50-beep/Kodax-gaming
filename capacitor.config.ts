@@ -1,7 +1,7 @@
 import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
-  appId: 'com.kodax.app',
+  appId: 'com.kodax.hub',
   appName: 'Kodax',
   webDir: 'dist',
   server: {
