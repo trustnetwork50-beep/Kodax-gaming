@@ -448,6 +448,15 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidAppConfig(data) {
+      return data.keys().hasAll(['apiBaseUrl', 'updatedAt']) &&
+        data.keys().hasOnly(['apiBaseUrl', 'updatedByEmail', 'updatedAt']) &&
+        data.apiBaseUrl is string && data.apiBaseUrl.size() <= 300 &&
+        (data.apiBaseUrl == '' || data.apiBaseUrl.matches('^https?://.*')) &&
+        isOptionalString(data, 'updatedByEmail', 120) &&
+        data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     match /users/{userId} {
@@ -765,7 +774,7 @@ service cloud.firestore {
           );
         allow update: if false;
         allow delete: if isVerifiedUser() && isValidId(streamId) && isValidId(commentId) &&
-          (existing().authorId == request.auth.uid ||
+          (existing().authorId == request.auth.uid || isAdmin() ||
             (exists(/databases/$(database)/documents/streams/$(streamId)) &&
              get(/databases/$(database)/documents/streams/$(streamId)).data.hostId == request.auth.uid));
       }
@@ -1117,6 +1126,21 @@ service cloud.firestore {
           exists(/databases/$(database)/documents/tournaments/$(tournamentId)) &&
           (get(/databases/$(database)/documents/tournaments/$(tournamentId)).data.organizerId == request.auth.uid || isAdmin());
       }
+    }
+
+    // Public Runtime Configuration (APK Backend Endpoint, Admin-Managed)
+    match /appConfig/{docId} {
+      allow get: if docId == 'runtime';
+      allow list: if false;
+      allow create: if isAdmin() &&
+        docId == 'runtime' &&
+        isValidAppConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isAdmin() &&
+        docId == 'runtime' &&
+        isValidAppConfig(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
     }
   }
 }

@@ -23,7 +23,7 @@ export function FloatingNav({
   return (
     <nav
       aria-label="Primary navigation"
-      className={`fixed bottom-0 left-0 right-0 z-40 border-t transition-colors duration-200 pb-[env(safe-area-inset-bottom)] ${
+      className={`fixed bottom-0 left-0 right-0 z-40 w-full max-w-full overflow-hidden select-none border-t transition-colors duration-200 pb-[env(safe-area-inset-bottom)] ${
         isLiveFullscreen
           ? 'bg-[#0A0A0C]/92 backdrop-blur-xl border-white/15'
           : 'bg-white/95 backdrop-blur-xl border-black/10'

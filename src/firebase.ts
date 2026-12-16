@@ -1,7 +1,9 @@
+import { Capacitor } from '@capacitor/core';
 import { initializeApp } from 'firebase/app';
 import {
   Auth,
   browserLocalPersistence,
+  browserPopupRedirectResolver,
   createUserWithEmailAndPassword,
   getAuth,
   getRedirectResult,
@@ -28,6 +30,7 @@ function createPersistentAuth(): Auth {
   try {
     return initializeAuth(app, {
       persistence: [indexedDBLocalPersistence, browserLocalPersistence],
+      popupRedirectResolver: browserPopupRedirectResolver,
     });
   } catch {
     const existing = getAuth(app);
@@ -82,20 +85,28 @@ export async function consumeGoogleRedirectResult() {
 }
 
 export async function signInWithGoogle() {
+  const isNative = (() => {
+    try {
+      return Capacitor.isNativePlatform();
+    } catch {
+      return false;
+    }
+  })();
+
   try {
-    return await signInWithPopup(auth, googleProvider);
+    return await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     const isStandaloneOrNative =
-      typeof window !== 'undefined' &&
-      (window.self === window.top ||
-        Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()));
+      isNative || (typeof window !== 'undefined' && window.self === window.top);
 
-    if (
-      isStandaloneOrNative &&
-      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
-    ) {
-      await signInWithRedirect(auth, googleProvider);
+    const canFallbackRedirect =
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment' ||
+      (isNative && (code === 'auth/internal-error' || code === 'auth/argument-error'));
+
+    if (isStandaloneOrNative && canFallbackRedirect) {
+      await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
       return null;
     }
     throw err;

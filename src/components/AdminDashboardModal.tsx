@@ -3,12 +3,14 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -22,6 +24,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Server,
   Shield,
   Trash2,
   Trophy,
@@ -38,7 +41,24 @@ import {
   TournamentMatch,
   UserProfile,
 } from '../types';
+import {
+  apiUrl,
+  isPrivatePreviewProxyUrl,
+  normalizeApiBaseUrl,
+  setRuntimeApiBaseUrl,
+} from '../utils/api';
+import {
+  clearIntegrationStatusCache,
+  getIntegrationStatus,
+  ServerIntegrationStatus,
+} from '../utils/cloudinary';
 import { formatRelativeTime } from '../utils/media';
+import {
+  adminPurgeAllStreams,
+  extractTimestampMs,
+  isStreamFreshlyLive,
+  terminateStreamDocument,
+} from '../utils/streams';
 
 interface AdminDashboardModalProps {
   open: boolean;
@@ -49,7 +69,7 @@ interface AdminDashboardModalProps {
   onStartDirectChat: (gamer: GamerDirectoryEntry) => void;
 }
 
-type AdminTab = 'approvals' | 'accounts' | 'posts' | 'live' | 'chats';
+type AdminTab = 'approvals' | 'accounts' | 'posts' | 'live' | 'chats' | 'server';
 
 interface PendingMatchRow {
   tournament: Tournament;
@@ -85,6 +105,33 @@ export function AdminDashboardModal({
   const [matchRows, setMatchRows] = useState<PendingMatchRow[]>([]);
   const [scoreDrafts, setScoreDrafts] = useState<Record<string, { a: string; b: string }>>({});
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [apkServerUrlInput, setApkServerUrlInput] = useState('');
+  const [apkServerSavedUrl, setApkServerSavedUrl] = useState('');
+  const [apkServerStatus, setApkServerStatus] = useState<ServerIntegrationStatus | null>(null);
+  const [apkServerTesting, setApkServerTesting] = useState(false);
+  const [apkServerSaving, setApkServerSaving] = useState(false);
+
+  // Load current APK server configuration & live service status when Admin opens dashboard
+  useEffect(() => {
+    if (!open || !isAdmin) return;
+    let cancelled = false;
+    void getDoc(doc(db, 'appConfig', 'runtime'))
+      .then((snap) => {
+        if (cancelled) return;
+        const saved = snap.exists() ? String(snap.data().apiBaseUrl || '') : '';
+        setApkServerSavedUrl(saved);
+        setApkServerUrlInput(saved);
+      })
+      .catch(() => {});
+    void getIntegrationStatus(true)
+      .then((status) => {
+        if (!cancelled) setApkServerStatus(status);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, isAdmin]);
 
   // Real-time collections visible ONLY when Admin opens dashboard
   useEffect(() => {
@@ -171,6 +218,7 @@ export function AdminDashboardModal({
                 data.startedAt && typeof data.startedAt.toMillis === 'function'
                   ? data.startedAt.toMillis()
                   : Date.now(),
+              updatedAtMs: extractTimestampMs(data.updatedAt),
             };
           })
           .filter((s) => !s.id.startsWith('starter-stream-'))
@@ -444,7 +492,7 @@ export function AdminDashboardModal({
     setBusyKey(`stream:${stream.id}`);
     try {
       if (removeDoc) {
-        await deleteDoc(doc(db, 'streams', stream.id));
+        await terminateStreamDocument(stream.id);
         setNotice(`Deleted stream "${stream.title}".`);
       } else {
         await updateDoc(doc(db, 'streams', stream.id), {
@@ -455,6 +503,23 @@ export function AdminDashboardModal({
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to update stream.');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePurgeAllStreams = async () => {
+    setBusyKey('stream:purge_all');
+    setErrorMsg(null);
+    try {
+      const removed = await adminPurgeAllStreams();
+      setNotice(
+        removed > 0
+          ? `Cleared ${removed} live stream record${removed === 1 ? '' : 's'}.`
+          : 'No live stream records needed clearing.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to clear live streams.');
     } finally {
       setBusyKey(null);
     }
@@ -481,6 +546,100 @@ export function AdminDashboardModal({
       setErrorMsg(err instanceof Error ? err.message : 'Unable to delete tournament.');
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const probeServerUrl = async (candidateOrigin: string): Promise<ServerIntegrationStatus> => {
+    const endpoint = candidateOrigin
+      ? `${candidateOrigin}/api/config/status`
+      : apiUrl('/api/config/status');
+    const res = await fetch(endpoint, { headers: { Accept: 'application/json' } });
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      return {
+        cloudinary: { configured: false, cloudName: '', signed: false, hasPreset: false },
+        zegocloud: { configured: false, appId: null },
+        authProxyBlocked: true,
+      };
+    }
+    return (await res.json()) as ServerIntegrationStatus;
+  };
+
+  const handleTestApkServer = async () => {
+    setErrorMsg(null);
+    setNotice(null);
+    const trimmed = apkServerUrlInput.trim();
+    const normalized = trimmed ? normalizeApiBaseUrl(trimmed) : '';
+    if (trimmed && !normalized) {
+      setErrorMsg('Enter a valid https:// server URL (e.g. https://kodax-app-xxxx.run.app).');
+      return;
+    }
+    if (normalized && isPrivatePreviewProxyUrl(normalized)) {
+      setErrorMsg(
+        'That is a private AI Studio preview URL (ais-pre / ais-dev). Deploy the app first to get a public Cloud Run URL.'
+      );
+      return;
+    }
+    setApkServerTesting(true);
+    try {
+      const probed = await probeServerUrl(normalized);
+      setApkServerStatus(probed);
+      if (probed.authProxyBlocked) {
+        setErrorMsg('Server returned a login/proxy page instead of JSON API. Use your deployed public URL.');
+      } else if (probed.zegocloud.configured) {
+        setNotice('Connection verified! Live streaming & media uploads are ready on this URL.');
+      } else {
+        setErrorMsg('Server responded, but ZegoCloud Live keys are not configured on that server.');
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to reach that server URL.');
+    } finally {
+      setApkServerTesting(false);
+    }
+  };
+
+  const handleSaveApkServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const adminEmail = auth.currentUser?.email;
+    if (!isAdmin || !adminEmail) return;
+    setErrorMsg(null);
+    setNotice(null);
+
+    const trimmed = apkServerUrlInput.trim();
+    const normalized = trimmed ? normalizeApiBaseUrl(trimmed) : '';
+    if (trimmed && !normalized) {
+      setErrorMsg('Enter a valid https:// server URL or leave blank to clear.');
+      return;
+    }
+    if (normalized && isPrivatePreviewProxyUrl(normalized)) {
+      setErrorMsg(
+        'Cannot save an ais-pre / ais-dev preview URL because Android APKs cannot pass AI Studio login cookies.'
+      );
+      return;
+    }
+
+    setApkServerSaving(true);
+    try {
+      await setDoc(doc(db, 'appConfig', 'runtime'), {
+        apiBaseUrl: normalized,
+        updatedByEmail: adminEmail,
+        updatedAt: serverTimestamp(),
+      });
+      setApkServerSavedUrl(normalized);
+      setApkServerUrlInput(normalized);
+      setRuntimeApiBaseUrl(normalized);
+      clearIntegrationStatusCache();
+      const refreshed = await getIntegrationStatus(true);
+      setApkServerStatus(refreshed);
+      setNotice(
+        normalized
+          ? 'Public APK Server URL saved! All Kodax Android APKs now connect to this backend.'
+          : 'APK Server URL cleared.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save APK Server URL.');
+    } finally {
+      setApkServerSaving(false);
     }
   };
 
@@ -570,7 +729,7 @@ export function AdminDashboardModal({
         animate={{ opacity: 1, y: 0 }}
         exit={{ opacity: 0, y: 20 }}
         transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-        className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden"
+        className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
       >
         {/* Top Bar */}
         <div className="h-14 px-4 border-b border-black/10 bg-white/95 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">
@@ -646,6 +805,7 @@ export function AdminDashboardModal({
                     id: 'chats',
                     label: `Groups & Arena (${chats.length + tournaments.length})`,
                   },
+                  { id: 'server', label: 'APK Server' },
                 ] as { id: AdminTab; label: string }[]
               ).map((item) => (
                 <button
@@ -960,77 +1120,102 @@ export function AdminDashboardModal({
 
             {/* TAB 4: LIVE ACTIVITIES */}
             {tab === 'live' && (
-              <div className="space-y-2.5">
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-black/10 bg-white px-4 py-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#0A0A0C]">
+                      Recorded Streams ({streams.length})
+                    </p>
+                    <p className="text-[11px] text-zinc-500">
+                      Purge stale or finished broadcasts from Following &amp; Live feeds.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busyKey === 'stream:purge_all' || streams.length === 0}
+                    onClick={() => void handlePurgeAllStreams()}
+                    className="min-h-[36px] px-3.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-45 shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{busyKey === 'stream:purge_all' ? 'Clearing...' : 'Clear All Live'}</span>
+                  </button>
+                </div>
+
                 {filteredStreams.length === 0 ? (
                   <p className="p-8 text-center text-sm text-zinc-500">
                     No live streams recorded yet.
                   </p>
                 ) : (
-                  filteredStreams.map((s) => (
-                    <div
-                      key={s.id}
-                      className="rounded-2xl border border-black/10 bg-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex items-center gap-2 text-xs font-bold">
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] ${
-                              s.isLive
-                                ? 'bg-red-600 text-white'
-                                : 'bg-zinc-200 text-zinc-700'
-                            }`}
-                          >
-                            {s.isLive ? 'LIVE' : 'ENDED'}
-                          </span>
-                          <span className="text-zinc-500 uppercase">
-                            {s.visibility} {s.audience ? `· ${s.audience}` : ''}
-                          </span>
+                  filteredStreams.map((s) => {
+                    const fresh = isStreamFreshlyLive(s);
+                    return (
+                      <div
+                        key={s.id}
+                        className="rounded-2xl border border-black/10 bg-white p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 text-xs font-bold">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] ${
+                                fresh
+                                  ? 'bg-red-600 text-white'
+                                  : s.isLive
+                                    ? 'bg-amber-500 text-white'
+                                    : 'bg-zinc-200 text-zinc-700'
+                              }`}
+                            >
+                              {fresh ? 'LIVE' : s.isLive ? 'STALE' : 'ENDED'}
+                            </span>
+                            <span className="text-zinc-500 uppercase">
+                              {s.visibility} {s.audience ? `· ${s.audience}` : ''}
+                            </span>
+                          </div>
+                          <p className="text-sm font-bold text-[#0A0A0C] truncate">
+                            {s.title}
+                          </p>
+                          <p className="text-xs text-zinc-500 truncate">
+                            @{s.hostHandle} · {s.gameTitle} · {s.viewerCount} watching ·{' '}
+                            {formatRelativeTime(s.startedAtMs)}
+                          </p>
                         </div>
-                        <p className="text-sm font-bold text-[#0A0A0C] truncate">
-                          {s.title}
-                        </p>
-                        <p className="text-xs text-zinc-500 truncate">
-                          @{s.hostHandle} · {s.gameTitle} · {s.viewerCount} watching ·{' '}
-                          {formatRelativeTime(s.startedAtMs)}
-                        </p>
-                      </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {s.isLive && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onClose();
-                                onWatchStream(s.id);
-                              }}
-                              className="min-h-[36px] px-3 rounded-full bg-[#0A0A0C] text-white text-xs font-bold inline-flex items-center gap-1"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>Watch</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busyKey === `stream:${s.id}`}
-                              onClick={() => void handleEndOrDeleteStream(s, false)}
-                              className="min-h-[36px] px-3 rounded-full bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-bold"
-                            >
-                              End Live
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          disabled={busyKey === `stream:${s.id}`}
-                          onClick={() => void handleEndOrDeleteStream(s, true)}
-                          aria-label="Delete stream"
-                          className="min-h-[36px] min-w-[36px] rounded-full hover:bg-red-50 text-red-600 flex items-center justify-center"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {s.isLive && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onClose();
+                                  onWatchStream(s.id);
+                                }}
+                                className="min-h-[36px] px-3 rounded-full bg-[#0A0A0C] text-white text-xs font-bold inline-flex items-center gap-1"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>Watch</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey === `stream:${s.id}`}
+                                onClick={() => void handleEndOrDeleteStream(s, false)}
+                                className="min-h-[36px] px-3 rounded-full bg-amber-100 hover:bg-amber-200 text-amber-900 text-xs font-bold"
+                              >
+                                End Live
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busyKey === `stream:${s.id}`}
+                            onClick={() => void handleEndOrDeleteStream(s, true)}
+                            aria-label="Delete stream"
+                            className="min-h-[36px] min-w-[36px] rounded-full hover:bg-red-50 text-red-600 flex items-center justify-center"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}
@@ -1130,6 +1315,105 @@ export function AdminDashboardModal({
                       </div>
                     ))}
                   </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 6: ANDROID APK BACKEND SERVER */}
+            {tab === 'server' && (
+              <div className="space-y-4">
+                <div className="rounded-3xl border border-black/10 bg-white p-5 space-y-4 shadow-sm">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-[#0A0A0C] text-white flex items-center justify-center shrink-0">
+                      <Server className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0 space-y-1">
+                      <h3 className="font-display text-base font-bold text-[#0A0A0C]">
+                        Android APK Public Server URL
+                      </h3>
+                      <p className="text-xs text-zinc-600 leading-relaxed">
+                        Standalone GitHub-built APKs cannot reach private AI Studio preview links
+                        (ais-pre / ais-dev). Deploy Kodax in AI Studio to Cloud Run, then paste your
+                        public deployed URL here so Live Streaming works inside every APK without
+                        rebuilding.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="rounded-2xl bg-zinc-50 border border-black/8 p-3">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                        Live Video (ZegoCloud)
+                      </p>
+                      <p
+                        className={`text-sm font-bold mt-0.5 ${
+                          apkServerStatus?.zegocloud.configured
+                            ? 'text-emerald-700'
+                            : 'text-amber-700'
+                        }`}
+                      >
+                        {apkServerStatus?.zegocloud.configured
+                          ? 'Ready & Reachable'
+                          : apkServerStatus?.authProxyBlocked
+                            ? 'Blocked by Private Preview Proxy'
+                            : 'Not Configured / Unreachable'}
+                      </p>
+                    </div>
+                    <div className="rounded-2xl bg-zinc-50 border border-black/8 p-3">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-500">
+                        Media CDN (Cloudinary)
+                      </p>
+                      <p
+                        className={`text-sm font-bold mt-0.5 ${
+                          apkServerStatus?.cloudinary.configured
+                            ? 'text-emerald-700'
+                            : 'text-zinc-700'
+                        }`}
+                      >
+                        {apkServerStatus?.cloudinary.configured
+                          ? `Ready (${apkServerStatus.cloudinary.cloudName})`
+                          : 'Using On-Device Fallback'}
+                      </p>
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleSaveApkServer} className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-bold text-zinc-600 mb-1.5">
+                        Public Deployed Server Origin
+                      </label>
+                      <input
+                        type="url"
+                        value={apkServerUrlInput}
+                        onChange={(e) => setApkServerUrlInput(e.target.value)}
+                        placeholder="https://your-deployed-kodax-service.run.app"
+                        className="w-full min-h-[46px] rounded-2xl bg-zinc-50 border border-black/15 px-4 text-sm text-[#0A0A0C] focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                      />
+                      {apkServerSavedUrl && (
+                        <p className="text-[11px] text-zinc-500 mt-1.5 truncate">
+                          Saved for APKs: {apkServerSavedUrl}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={apkServerTesting}
+                        onClick={() => void handleTestApkServer()}
+                        className="min-h-[42px] px-4 rounded-full bg-zinc-100 hover:bg-zinc-200 text-xs font-bold text-[#0A0A0C] disabled:opacity-50"
+                      >
+                        {apkServerTesting ? 'Testing...' : 'Test URL'}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={apkServerSaving}
+                        className="min-h-[42px] px-5 rounded-full bg-[#0A0A0C] hover:bg-zinc-800 text-xs font-bold text-white disabled:opacity-50"
+                      >
+                        {apkServerSaving ? 'Saving...' : 'Save for All APKs'}
+                      </button>
+                    </div>
+                  </form>
                 </div>
               </div>
             )}

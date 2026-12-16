@@ -379,6 +379,17 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tournamentId", "round", "roundLabel", "matchIndex", "status", "createdAt", "updatedAt"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Public runtime configuration for standalone mobile APK clients (no secrets).",
+      "type": "object",
+      "properties": {
+        "apiBaseUrl": { "type": "string", "maxLength": 300 },
+        "updatedByEmail": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["apiBaseUrl", "updatedAt"]
     }
   },
   "firestore": {
@@ -402,6 +413,7 @@
     "/chats/{chatId}/typing/{userId}": { "schema": { "$ref": "#/entities/ChatTyping" }, "description": "Real-time typing presence inside chats." },
     "/tournaments/{tournamentId}": { "schema": { "$ref": "#/entities/Tournament" }, "description": "Arena competitive tournaments." },
     "/tournaments/{tournamentId}/participants/{userId}": { "schema": { "$ref": "#/entities/TournamentParticipant" }, "description": "Tournament registered players." },
-    "/tournaments/{tournamentId}/matches/{matchId}": { "schema": { "$ref": "#/entities/TournamentMatch" }, "description": "Tournament bracket matches." }
+    "/tournaments/{tournamentId}/matches/{matchId}": { "schema": { "$ref": "#/entities/TournamentMatch" }, "description": "Tournament bracket matches." },
+    "/appConfig/{docId}": { "schema": { "$ref": "#/entities/AppConfig" }, "description": "Runtime APK backend endpoint configuration." }
   }
 }

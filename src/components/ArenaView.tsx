@@ -415,6 +415,7 @@ export function ArenaView({
         const uploaded = await uploadToCloudinary(bannerFile, {
           folder: 'kodax/posts',
           resourceType: 'image',
+          maxDataUrlLength: 180000,
         });
         uploadedBannerUrl = uploaded.secureUrl;
       } catch (err) {
@@ -889,6 +890,7 @@ export function ArenaView({
         const uploaded = await uploadToCloudinary(proofFile, {
           folder: 'kodax/posts',
           resourceType: 'image',
+          maxDataUrlLength: 180000,
         });
         finalProofUrl = uploaded.secureUrl;
       }
@@ -936,7 +938,7 @@ export function ArenaView({
   };
 
   return (
-    <div className="max-w-5xl mx-auto px-4 pt-5 pb-28 space-y-5">
+    <div className="w-full max-w-5xl mx-auto px-4 pt-5 pb-28 space-y-5 overflow-x-clip">
       {/* Arena Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="space-y-1">
@@ -1157,7 +1159,7 @@ export function ArenaView({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 24 }}
             transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden"
+            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
           >
             {/* Top Bar */}
             <div className="h-14 px-4 border-b border-black/10 bg-white/95 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">

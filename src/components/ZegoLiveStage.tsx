@@ -174,6 +174,7 @@ export function ZegoLiveStage({
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
+            Accept: 'application/json',
             Authorization: `Bearer ${idToken}`,
           },
           body: JSON.stringify({
@@ -181,6 +182,13 @@ export function ZegoLiveStage({
             role: isHost ? 'host' : 'audience',
           }),
         });
+
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          throw new Error(
+            'This APK cannot reach the private preview server for Live tokens. Set your public deployed URL in Admin Oversight -> APK Server.'
+          );
+        }
 
         const data = (await res.json().catch(() => ({}))) as {
           appId?: number;

@@ -1,5 +1,5 @@
 import { auth } from '../firebase';
-import { apiUrl } from './api';
+import { apiUrl, hasPublicApiBackend } from './api';
 
 export type CloudinaryFolder = 'kodax/posts' | 'kodax/profiles' | 'kodax/chats';
 export type CloudinaryResourceType = 'image' | 'video' | 'auto';
@@ -9,6 +9,7 @@ export interface CloudinaryUploadResult {
   publicId: string;
   resourceType: string;
   bytes: number;
+  mimeType?: string;
 }
 
 export interface ServerIntegrationStatus {
@@ -22,24 +23,43 @@ export interface ServerIntegrationStatus {
     configured: boolean;
     appId: number | null;
   };
+  authProxyBlocked?: boolean;
 }
 
 let cachedStatus: ServerIntegrationStatus | null = null;
 let statusPromise: Promise<ServerIntegrationStatus> | null = null;
 
+export function clearIntegrationStatusCache() {
+  cachedStatus = null;
+  statusPromise = null;
+}
+
 export async function getIntegrationStatus(forceRefresh = false): Promise<ServerIntegrationStatus> {
   if (cachedStatus && !forceRefresh) return cachedStatus;
   if (statusPromise && !forceRefresh) return statusPromise;
 
-  statusPromise = fetch(apiUrl('/api/config/status'))
+  statusPromise = fetch(apiUrl('/api/config/status'), {
+    headers: { Accept: 'application/json' },
+  })
     .then(async (res) => {
-      if (!res.ok) {
-        throw new Error('Unable to check service status.');
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        const blockedStatus: ServerIntegrationStatus = {
+          cloudinary: { configured: false, cloudName: '', signed: false, hasPreset: false },
+          zegocloud: { configured: false, appId: null },
+          authProxyBlocked: true,
+        };
+        return blockedStatus;
       }
       const data = (await res.json()) as ServerIntegrationStatus;
       cachedStatus = data;
       return data;
     })
+    .catch(() => ({
+      cloudinary: { configured: false, cloudName: '', signed: false, hasPreset: false },
+      zegocloud: { configured: false, appId: null },
+      authProxyBlocked: !hasPublicApiBackend(),
+    }))
     .finally(() => {
       statusPromise = null;
     });
@@ -115,10 +135,6 @@ export function getVideoPosterUrl(url?: string): string | null {
   return cleanBase.replace(/\.(mp4|mov|webm|mkv|avi)(\?.*)?$/i, '.jpg$2');
 }
 
-/**
- * Fast on-device image optimization for files > 300 KB so mobile uploads finish
- * rapidly without visible quality loss.
- */
 async function maybeOptimizeImage(
   file: File,
   maxDimension = 1280
@@ -194,20 +210,167 @@ async function maybeOptimizeImage(
   });
 }
 
+function readFileAsDataUrl(file: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Could not read file data.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Could not read selected file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function encodeImageWithinBudget(
+  file: File,
+  maxDataUrlChars: number,
+  initialMaxDimension: number
+): Promise<string> {
+  if (file.type === 'image/svg+xml' || file.type === 'image/gif') {
+    const direct = await readFileAsDataUrl(file);
+    if (direct.length <= maxDataUrlChars) {
+      return direct;
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+
+    img.onload = async () => {
+      try {
+        if (typeof img.decode === 'function') {
+          await img.decode().catch(() => {});
+        }
+        const natW = img.naturalWidth || img.width;
+        const natH = img.naturalHeight || img.height;
+        if (!natW || !natH) {
+          reject(new Error('Unable to read image dimensions.'));
+          return;
+        }
+
+        const dimensionSteps = [initialMaxDimension, 960, 720, 540, 380];
+        const qualitySteps = [0.84, 0.72, 0.6, 0.48, 0.36];
+
+        for (const maxDim of dimensionSteps) {
+          const scale = Math.min(1, maxDim / Math.max(natW, natH));
+          const width = Math.max(1, Math.round(natW * scale));
+          const height = Math.max(1, Math.round(natH * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) continue;
+
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+
+          for (const quality of qualitySteps) {
+            const candidate = canvas.toDataURL('image/jpeg', quality);
+            if (candidate.length <= maxDataUrlChars) {
+              resolve(candidate);
+              return;
+            }
+          }
+        }
+
+        reject(new Error('Image is too large. Please pick a smaller photo.'));
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Failed to process image.'));
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Unable to load selected photo.'));
+    };
+
+    img.src = objectUrl;
+  });
+}
+
+function uploadBlobToCloudinaryXhr(
+  endpoint: string,
+  formData: FormData,
+  resourceType: CloudinaryResourceType,
+  fallbackSize: number,
+  onProgress?: (percent: number) => void
+): Promise<CloudinaryUploadResult> {
+  return new Promise<CloudinaryUploadResult>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', endpoint);
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        const pct = Math.min(99, Math.round((evt.loaded / evt.total) * 100));
+        onProgress(pct);
+      }
+    };
+
+    xhr.onload = () => {
+      try {
+        const parsed = JSON.parse(xhr.responseText || '{}') as {
+          secure_url?: string;
+          public_id?: string;
+          resource_type?: string;
+          bytes?: number;
+          error?: { message?: string };
+        };
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.secure_url) {
+          onProgress?.(100);
+          const optimizedUrl =
+            resourceType === 'video' || parsed.resource_type === 'video'
+              ? optimizeMediaDeliveryUrl(parsed.secure_url, 'video')
+              : resourceType === 'image' || parsed.resource_type === 'image'
+                ? optimizeMediaDeliveryUrl(parsed.secure_url, 'image')
+                : parsed.secure_url;
+          resolve({
+            secureUrl: optimizedUrl,
+            publicId: parsed.public_id || '',
+            resourceType: parsed.resource_type || resourceType,
+            bytes: Number(parsed.bytes || fallbackSize),
+          });
+        } else {
+          reject(
+            new Error(parsed.error?.message || `Media upload failed (${xhr.status}).`)
+          );
+        }
+      } catch {
+        reject(new Error('Unexpected response while uploading media.'));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading media. Please try again.'));
+    };
+
+    xhr.send(formData);
+  });
+}
+
 /**
- * Fast direct media upload using server-authorized signature with live progress.
+ * Fast direct media upload using server-authorized signature when available,
+ * with automatic on-device optimization fallback for standalone APK installs.
  */
 export async function uploadToCloudinary(
   file: File,
   options: {
     folder: CloudinaryFolder;
     resourceType?: CloudinaryResourceType;
+    maxDataUrlLength?: number;
     onProgress?: (percent: number) => void;
   }
 ): Promise<CloudinaryUploadResult> {
   const user = auth.currentUser;
   if (!user) {
-    throw new Error('Please sign in with Google before uploading media.');
+    throw new Error('Please sign in before uploading media.');
   }
 
   const maxBytes = options.resourceType === 'video' ? 100 * 1024 * 1024 : 20 * 1024 * 1024;
@@ -230,24 +393,7 @@ export async function uploadToCloudinary(
   const idToken = await user.getIdToken();
   const maxDim = options.folder === 'kodax/profiles' ? 1280 : 1440;
 
-  const [signRes, payload] = await Promise.all([
-    fetch(apiUrl('/api/cloudinary/sign'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({
-        folder: options.folder,
-        resourceType,
-      }),
-    }),
-    resourceType === 'image'
-      ? maybeOptimizeImage(file, maxDim)
-      : Promise.resolve({ blob: file, filename: file.name || 'media' }),
-  ]);
-
-  const signData = (await signRes.json()) as {
+  interface CloudinarySignPayload {
     error?: string;
     mode?: 'signed' | 'unsigned';
     cloudName?: string;
@@ -257,82 +403,123 @@ export async function uploadToCloudinary(
     uploadPreset?: string;
     folder?: string;
     resourceType?: string;
-  };
-
-  if (!signRes.ok || !signData.cloudName) {
-    throw new Error(
-      signData.error?.toLowerCase().includes('cloudinary')
-        ? 'Media upload service is currently unavailable.'
-        : signData.error || 'Media upload service is currently unavailable.'
-    );
   }
 
-  const formData = new FormData();
-  formData.append('file', payload.blob, payload.filename);
-  formData.append('folder', signData.folder || options.folder);
+  let signData: CloudinarySignPayload | null = null;
+  let optimizedPayload: { blob: Blob; filename: string } | null = null;
 
-  if (signData.mode === 'signed' && signData.apiKey && signData.signature && signData.timestamp) {
-    formData.append('api_key', signData.apiKey);
-    formData.append('timestamp', String(signData.timestamp));
-    formData.append('signature', signData.signature);
-  } else if (signData.uploadPreset) {
-    formData.append('upload_preset', signData.uploadPreset);
-  } else {
-    throw new Error('Media upload configuration is incomplete.');
-  }
+  if (hasPublicApiBackend()) {
+    try {
+      const [signRes, payload] = await Promise.all([
+        fetch(apiUrl('/api/cloudinary/sign'), {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            folder: options.folder,
+            resourceType,
+          }),
+        }),
+        resourceType === 'image'
+          ? maybeOptimizeImage(file, maxDim)
+          : Promise.resolve({ blob: file, filename: file.name || 'media' }),
+      ]);
+      optimizedPayload = payload;
 
-  const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(signData.cloudName)}/${encodeURIComponent(signData.resourceType || resourceType)}/upload`;
-
-  return new Promise<CloudinaryUploadResult>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', endpoint);
-
-    xhr.upload.onprogress = (evt) => {
-      if (evt.lengthComputable && options.onProgress) {
-        const pct = Math.min(99, Math.round((evt.loaded / evt.total) * 100));
-        options.onProgress(pct);
-      }
-    };
-
-    xhr.onload = () => {
-      try {
-        const parsed = JSON.parse(xhr.responseText || '{}') as {
-          secure_url?: string;
-          public_id?: string;
-          resource_type?: string;
-          bytes?: number;
-          error?: { message?: string };
-        };
-        if (xhr.status >= 200 && xhr.status < 300 && parsed.secure_url) {
-          options.onProgress?.(100);
-          const optimizedUrl =
-            resourceType === 'video' || parsed.resource_type === 'video'
-              ? optimizeMediaDeliveryUrl(parsed.secure_url, 'video')
-              : resourceType === 'image' || parsed.resource_type === 'image'
-                ? optimizeMediaDeliveryUrl(parsed.secure_url, 'image')
-                : parsed.secure_url;
-          resolve({
-            secureUrl: optimizedUrl,
-            publicId: parsed.public_id || '',
-            resourceType: parsed.resource_type || resourceType,
-            bytes: Number(parsed.bytes || file.size),
-          });
-        } else {
-          reject(
-            new Error(
-              parsed.error?.message || `Media upload failed (${xhr.status}).`
-            )
-          );
+      const contentType = signRes.headers.get('content-type') || '';
+      if (signRes.ok && contentType.includes('application/json')) {
+        const parsed = (await signRes.json()) as CloudinarySignPayload;
+        if (parsed.cloudName) {
+          signData = parsed;
         }
-      } catch {
-        reject(new Error('Unexpected response while uploading media.'));
       }
-    };
+    } catch {
+      // Fall back cleanly below when running inside standalone APK without public server
+    }
+  }
 
-    xhr.onerror = () => {
-      reject(new Error('Network error while uploading media. Please try again.'));
-    };
+  // Optional client-configured unsigned Cloudinary preset
+  if (!signData) {
+    const envCloud = (import.meta.env.VITE_CLOUDINARY_CLOUD_NAME || '').trim();
+    const envPreset = (import.meta.env.VITE_CLOUDINARY_UPLOAD_PRESET || '').trim();
+    if (envCloud && envPreset) {
+      signData = {
+        mode: 'unsigned',
+        cloudName: envCloud,
+        uploadPreset: envPreset,
+        folder: options.folder,
+        resourceType,
+      };
+      if (!optimizedPayload) {
+        optimizedPayload =
+          resourceType === 'image'
+            ? await maybeOptimizeImage(file, maxDim)
+            : { blob: file, filename: file.name || 'media' };
+      }
+    }
+  }
 
-    xhr.send(formData);
-  });
+  if (signData && signData.cloudName && optimizedPayload) {
+    const formData = new FormData();
+    formData.append('file', optimizedPayload.blob, optimizedPayload.filename);
+    formData.append('folder', signData.folder || options.folder);
+
+    if (signData.mode === 'signed' && signData.apiKey && signData.signature && signData.timestamp) {
+      formData.append('api_key', signData.apiKey);
+      formData.append('timestamp', String(signData.timestamp));
+      formData.append('signature', signData.signature);
+    } else if (signData.uploadPreset) {
+      formData.append('upload_preset', signData.uploadPreset);
+    }
+
+    if (formData.has('signature') || formData.has('upload_preset')) {
+      const endpoint = `https://api.cloudinary.com/v1_1/${encodeURIComponent(signData.cloudName)}/${encodeURIComponent(signData.resourceType || resourceType)}/upload`;
+      return uploadBlobToCloudinaryXhr(
+        endpoint,
+        formData,
+        resourceType,
+        file.size,
+        options.onProgress
+      );
+    }
+  }
+
+  // Standalone APK fallback when Cloudinary signing server isn't reachable:
+  if (resourceType === 'image') {
+    const budget =
+      options.maxDataUrlLength || (options.folder === 'kodax/posts' ? 720000 : 180000);
+    const initialDim = budget <= 200000 ? 720 : 1280;
+    const dataUrl = await encodeImageWithinBudget(file, budget, initialDim);
+    options.onProgress?.(100);
+    return {
+      secureUrl: dataUrl,
+      publicId: '',
+      resourceType: 'image',
+      bytes: dataUrl.length,
+    };
+  }
+
+  if (resourceType === 'video' && options.folder === 'kodax/posts') {
+    if (file.size > 5 * 1024 * 1024) {
+      throw new Error(
+        'Video uploads over 5 MB require a public backend URL configured in Admin Settings or a direct MP4 link.'
+      );
+    }
+    const dataUrl = await readFileAsDataUrl(file);
+    options.onProgress?.(100);
+    return {
+      secureUrl: dataUrl,
+      publicId: '',
+      resourceType: 'video',
+      bytes: file.size,
+      mimeType: file.type || 'video/mp4',
+    };
+  }
+
+  throw new Error(
+    'Media upload server is unavailable in this APK. Configure your public server URL in Admin Oversight.'
+  );
 }

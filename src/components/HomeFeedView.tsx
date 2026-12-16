@@ -65,6 +65,7 @@ import {
 } from '../utils/cloudinary';
 import { canStartDirectMessage, followUser, unfollowUser } from '../utils/follows';
 import { formatCompactNumber, formatRelativeTime } from '../utils/media';
+import { extractTimestampMs, isStreamFreshlyLive } from '../utils/streams';
 import { getThoughtTheme, THOUGHT_THEMES } from '../utils/thoughtThemes';
 import { FeedVideoPlayer } from './FeedVideoPlayer';
 import { MediaEditorModal } from './MediaEditorModal';
@@ -73,7 +74,7 @@ interface HomeFeedViewProps {
   currentUserId: string | null;
   profile: UserProfile | null;
   onRequireAuth: () => void;
-  onNavigateLive: () => void;
+  onNavigateLive: (streamId?: string) => void;
   onStartDirectChat?: (gamer: GamerDirectoryEntry) => void;
   onOpenGlobalSearch?: () => void;
 }
@@ -202,6 +203,15 @@ export function HomeFeedView({
       setHiddenPostIds(new Set());
     }
   }, [currentUserId]);
+
+  const [streamNowTick, setStreamNowTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setStreamNowTick(Date.now());
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     if (profile?.favoriteGame) {
@@ -355,11 +365,13 @@ export function HomeFeedView({
     const q = query(
       collection(db, 'streams'),
       where('visibility', '==', 'public'),
-      limit(20)
+      orderBy('startedAt', 'desc'),
+      limit(25)
     );
     const unsub = onSnapshot(
       q,
       (snap) => {
+        const nowMs = Date.now();
         const active: LiveStream[] = snap.docs
           .map((d) => {
             const data = d.data();
@@ -380,9 +392,10 @@ export function HomeFeedView({
                 data.startedAt && typeof data.startedAt.toMillis === 'function'
                   ? data.startedAt.toMillis()
                   : Date.now(),
+              updatedAtMs: extractTimestampMs(data.updatedAt),
             };
           })
-          .filter((s) => s.isLive && !s.id.startsWith('starter-stream-'));
+          .filter((s) => isStreamFreshlyLive(s, nowMs));
         setLiveStreams(active);
       },
       () => {}
@@ -642,11 +655,10 @@ export function HomeFeedView({
         if ((draftType === 'image' || draftType === 'video') && !finalMediaUrl) {
           throw new Error('Unable to attach media.');
         }
-        if (draftType === 'video' && draftTrim && finalMediaUrl) {
+        if (draftType === 'video' && draftTrim && finalMediaUrl && !finalMediaUrl.startsWith('data:video/')) {
           finalMediaUrl = applyVideoTrimToUrl(finalMediaUrl, draftTrim.start, draftTrim.end);
         }
 
-        const batch = writeBatch(db);
         const payload: Record<string, unknown> = {
           authorId: authorSnapshot.authorId,
           authorName: authorSnapshot.authorName,
@@ -666,12 +678,55 @@ export function HomeFeedView({
         if (authorSnapshot.authorAvatar) {
           payload.authorAvatar = authorSnapshot.authorAvatar;
         }
-        if ((draftType === 'image' || draftType === 'video') && finalMediaUrl) {
-          payload.mediaUrl = finalMediaUrl;
-        }
 
-        batch.set(postRef, payload);
-        await batch.commit();
+        if (draftType === 'video' && finalMediaUrl && finalMediaUrl.startsWith('data:video/')) {
+          const rawDataUrl = finalMediaUrl.split('#')[0];
+          const CHUNK_SIZE = 450000;
+          const chunks: string[] = [];
+          for (let offset = 0; offset < rawDataUrl.length; offset += CHUNK_SIZE) {
+            chunks.push(rawDataUrl.slice(offset, offset + CHUNK_SIZE));
+          }
+          if (chunks.length === 0 || chunks.length > 40) {
+            throw new Error('Video is too large. Please pick a shorter clip (5 MB max).');
+          }
+
+          const semiIdx = rawDataUrl.indexOf(';');
+          const mimeType =
+            semiIdx > 5 ? rawDataUrl.slice(5, semiIdx).slice(0, 80) : 'video/mp4';
+
+          payload.mediaChunkCount = chunks.length;
+          payload.mediaMimeType = mimeType;
+
+          // Create parent post first so Firestore mediaChunks rule can verify authorId
+          await setDoc(postRef, payload);
+
+          try {
+            for (let start = 0; start < chunks.length; start += 8) {
+              const chunkBatch = writeBatch(db);
+              const slice = chunks.slice(start, start + 8);
+              slice.forEach((chunkData, sliceIdx) => {
+                const idx = start + sliceIdx;
+                const chunkRef = doc(db, 'posts', draftId, 'mediaChunks', `chunk_${idx}`);
+                chunkBatch.set(chunkRef, {
+                  postId: draftId,
+                  authorId: authorSnapshot.authorId,
+                  index: idx,
+                  data: chunkData,
+                  createdAt: serverTimestamp(),
+                });
+              });
+              await chunkBatch.commit();
+            }
+          } catch (chunkErr) {
+            await deleteDoc(postRef).catch(() => {});
+            throw chunkErr;
+          }
+        } else {
+          if ((draftType === 'image' || draftType === 'video') && finalMediaUrl) {
+            payload.mediaUrl = finalMediaUrl;
+          }
+          await setDoc(postRef, payload);
+        }
 
         window.setTimeout(() => {
           setOptimisticPosts((prev) => prev.filter((p) => p.id !== draftId));
@@ -687,7 +742,11 @@ export function HomeFeedView({
         if (err instanceof Error && err.message.startsWith('{')) {
           handleFirestoreError(err, OperationType.CREATE, `posts/${draftId}`);
         } else {
-          showToast('Could not publish post. Please try again.');
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : 'Could not publish post. Please try again.';
+          showToast(msg);
         }
       }
     })();
@@ -1095,7 +1154,9 @@ export function HomeFeedView({
     return list;
   })();
 
-  const followedLiveStreams = liveStreams.filter((s) => followingIds.has(s.hostId));
+  const followedLiveStreams = liveStreams.filter(
+    (s) => followingIds.has(s.hostId) && isStreamFreshlyLive(s, streamNowTick)
+  );
 
   const filteredPosts = combinedPosts
     .filter((p) => !hiddenPostIds.has(p.id))
@@ -1149,7 +1210,7 @@ export function HomeFeedView({
     : [];
 
   return (
-    <div className="max-w-5xl mx-auto px-0 sm:px-4 pt-3 pb-24 lg:grid lg:grid-cols-12 lg:gap-8">
+    <div className="w-full max-w-5xl mx-auto px-0 sm:px-4 pt-3 pb-24 overflow-x-clip lg:grid lg:grid-cols-12 lg:gap-8">
       {/* Subtle Feedback Toast */}
       <AnimatePresence>
         {feedToast && (
@@ -1165,10 +1226,10 @@ export function HomeFeedView({
       </AnimatePresence>
 
       {/* Instagram-style Single Feed Column */}
-      <div className="lg:col-span-7 max-w-[560px] w-full mx-auto space-y-3.5">
+      <div className="lg:col-span-7 max-w-[560px] w-full min-w-0 mx-auto space-y-3.5 overflow-x-clip">
         {/* For You / Following Primary Feed Switcher */}
-        <div className="px-4 sm:px-0 flex items-center justify-between gap-3">
-          <div className="grid grid-cols-2 p-1 rounded-full glass-surface flex-1 max-w-[260px]">
+        <div className="px-4 sm:px-0 flex items-center justify-between gap-2.5 min-w-0">
+          <div className="grid grid-cols-2 p-1 rounded-full glass-surface flex-1 min-w-0 max-w-[260px]">
             <button
               type="button"
               onClick={() => setFeedMode('forYou')}
@@ -1280,7 +1341,7 @@ export function HomeFeedView({
                   <button
                     key={stream.id}
                     type="button"
-                    onClick={onNavigateLive}
+                    onClick={() => onNavigateLive(stream.id)}
                     className="flex items-center gap-2.5 px-3 py-2 rounded-2xl bg-[#0A0A0C] text-white shrink-0 hover:bg-zinc-800 transition-colors text-left"
                   >
                     <div className="relative w-9 h-9 rounded-full bg-white text-[#0A0A0C] flex items-center justify-center text-xs font-bold overflow-hidden ring-2 ring-red-500">
@@ -1477,7 +1538,7 @@ export function HomeFeedView({
                           onDoubleClick={() => handleDoubleTap(post)}
                           className={`relative ${tTheme.cardClass} ${tTheme.textClass} px-6 py-11 cursor-pointer select-none`}
                         >
-                          <p className="font-display text-xl sm:text-2xl font-semibold leading-snug whitespace-pre-wrap">
+                          <p className="font-display text-xl sm:text-2xl font-semibold leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                             {post.content}
                           </p>
                           <AnimatePresence>
@@ -1547,7 +1608,7 @@ export function HomeFeedView({
                   {/* Inline Caption (tappable creator handle) */}
                   {post.type !== 'thought' && (
                     <div className="px-4 pb-4">
-                      <p className="text-[15.5px] text-[#0A0A0C] leading-relaxed">
+                      <p className="text-[15.5px] text-[#0A0A0C] leading-relaxed break-words [overflow-wrap:anywhere]">
                         <button
                           type="button"
                           onClick={() => void handleOpenCreatorProfile(post)}
@@ -1598,7 +1659,7 @@ export function HomeFeedView({
               </h3>
               <button
                 type="button"
-                onClick={onNavigateLive}
+                onClick={() => onNavigateLive()}
                 className="text-sm font-semibold text-[#0A0A0C] hover:underline"
               >
                 Watch Live
@@ -1619,7 +1680,7 @@ export function HomeFeedView({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 24 }}
             transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden"
+            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
           >
             {/* Full-Screen Sticky Top Bar */}
             <div className="h-14 px-4 border-b border-black/10 bg-white/95 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">
@@ -2414,7 +2475,7 @@ export function HomeFeedView({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 24 }}
             transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden"
+            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
           >
             {/* Sticky Full-Page Header */}
             <div className="h-14 px-4 border-b border-black/10 bg-white/95 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">

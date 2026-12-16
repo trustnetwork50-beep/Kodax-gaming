@@ -7,13 +7,57 @@
     --font-mono: 'DM Sans', system-ui, -apple-system, sans-serif;
   }
 
+  html,
+  body {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+    overscroll-behavior: none;
+    overscroll-behavior-x: none;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+  }
+
   html {
     font-family: var(--font-sans);
     font-size: 16.5px;
     line-height: 1.55;
     background-color: #ffffff;
     color: #0a0a0c;
-    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    margin: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
+  }
+
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
+  input,
+  textarea,
+  select,
+  [contenteditable='true'] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  @media (max-width: 767px) {
+    html,
+    body {
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+    }
+
+    html::-webkit-scrollbar,
+    body::-webkit-scrollbar {
+      display: none;
+    }
   }
 
   @media (min-width: 640px) {

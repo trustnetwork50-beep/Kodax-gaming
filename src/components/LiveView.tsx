@@ -1,8 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   addDoc,
   collection,
-  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -14,7 +13,6 @@ import {
   serverTimestamp,
   updateDoc,
   where,
-  writeBatch,
 } from 'firebase/firestore';
 import {
   ArrowLeft,
@@ -35,6 +33,7 @@ import {
   Play,
   Plus,
   Radio,
+  RefreshCw,
   Send,
   StopCircle,
   Trophy,
@@ -59,6 +58,7 @@ import {
   UserProfile,
   VALIDATION_LIMITS,
 } from '../types';
+import { hasPublicApiBackend, isNativeCapacitorApp } from '../utils/api';
 import {
   getIntegrationStatus,
   getVideoPosterUrl,
@@ -66,6 +66,13 @@ import {
 } from '../utils/cloudinary';
 import { canStartDirectMessage, followUser, unfollowUser } from '../utils/follows';
 import { formatCompactNumber } from '../utils/media';
+import {
+  LIVE_HEARTBEAT_INTERVAL_MS,
+  cleanupStaleLiveStreamsForActor,
+  extractTimestampMs,
+  isStreamFreshlyLive,
+  terminateStreamDocument,
+} from '../utils/streams';
 import { getThoughtTheme } from '../utils/thoughtThemes';
 import { ZegoLiveStage } from './ZegoLiveStage';
 
@@ -95,7 +102,8 @@ export function LiveView({
   prefillLive = null,
   onClearPrefillLive,
 }: LiveViewProps) {
-  const [streams, setStreams] = useState<LiveStream[]>([]);
+  const [rawStreams, setRawStreams] = useState<LiveStream[]>([]);
+  const [streamNowTick, setStreamNowTick] = useState(() => Date.now());
   const [streamsLoading, setStreamsLoading] = useState(true);
   const [activeIndex, setActiveIndex] = useState(0);
   const [showChat, setShowChat] = useState(true);
@@ -105,12 +113,15 @@ export function LiveView({
 
   // Live broadcast room state
   const [liveServiceReady, setLiveServiceReady] = useState<boolean>(false);
+  const [liveAuthProxyBlocked, setLiveAuthProxyBlocked] = useState<boolean>(false);
+  const [liveStatusChecking, setLiveStatusChecking] = useState<boolean>(false);
   const [liveNotice, setLiveNotice] = useState<string | null>(null);
   const [liveRoomViewerCount, setLiveRoomViewerCount] = useState<number | null>(null);
   const [liveRetryNonce, setLiveRetryNonce] = useState(0);
 
   // Go Live sheet state
   const [goLiveOpen, setGoLiveOpen] = useState(false);
+  const [goLiveError, setGoLiveError] = useState<string | null>(null);
   const [streamTitle, setStreamTitle] = useState('');
   const [streamGame, setStreamGame] = useState('Free Fire');
   const [streamSource, setStreamSource] = useState<StreamSource>('camera');
@@ -138,6 +149,11 @@ export function LiveView({
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
   const [followerIds, setFollowerIds] = useState<Set<string>>(new Set());
   const [followBusyUid, setFollowBusyUid] = useState<string | null>(null);
+
+  const streams = React.useMemo(
+    () => rawStreams.filter((s) => isStreamFreshlyLive(s, streamNowTick)),
+    [rawStreams, streamNowTick]
+  );
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const activeStream: LiveStream | null = streams[activeIndex] || streams[0] || null;
@@ -171,21 +187,29 @@ export function LiveView({
     onClearPrefillLive?.();
   }, [prefillLive, currentUserId, profile, onRequireAuth, onClearPrefillLive]);
 
-  // Check if live video service is ready
-  useEffect(() => {
-    let cancelled = false;
-    void getIntegrationStatus()
-      .then((status) => {
-        if (cancelled) return;
-        setLiveServiceReady(status.zegocloud.configured);
-      })
-      .catch(() => {
-        if (!cancelled) setLiveServiceReady(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+  const refreshLiveServiceStatus = useCallback(async (force = false) => {
+    setLiveStatusChecking(true);
+    try {
+      const status = await getIntegrationStatus(force);
+      setLiveServiceReady(status.zegocloud.configured);
+      setLiveAuthProxyBlocked(Boolean(status.authProxyBlocked));
+      return status;
+    } catch {
+      setLiveServiceReady(false);
+      setLiveAuthProxyBlocked(!hasPublicApiBackend());
+      return null;
+    } finally {
+      setLiveStatusChecking(false);
+    }
   }, []);
+
+  // Check if live video service is ready on mount & when opening Go Live sheet
+  useEffect(() => {
+    void refreshLiveServiceStatus(goLiveOpen);
+    if (goLiveOpen) {
+      setGoLiveError(null);
+    }
+  }, [goLiveOpen, refreshLiveServiceStatus]);
 
   // Subscribe to public live streams (+ own private streams if signed in)
   useEffect(() => {
@@ -226,6 +250,7 @@ export function LiveView({
         viewerCount: Number(data.viewerCount || 0),
         startedAtMs:
           started && typeof started.toMillis === 'function' ? started.toMillis() : Date.now(),
+        updatedAtMs: extractTimestampMs(data.updatedAt),
       };
     };
 
@@ -241,14 +266,13 @@ export function LiveView({
         (a, b) => b.startedAtMs - a.startedAtMs
       );
       setStreamsLoading(false);
+      setRawStreams(liveOnly);
       if (liveOnly.length === 0) {
-        setStreams([]);
         setActiveIndex(0);
         setLiveNotice(null);
         setLiveRoomViewerCount(null);
         return;
       }
-      setStreams(liveOnly);
       setActiveIndex((prev) => (prev >= liveOnly.length ? 0 : prev));
     };
 
@@ -295,6 +319,47 @@ export function LiveView({
       unsubOwn?.();
     };
   }, [currentUserId]);
+
+  // Periodically advance clock so ended/stale streams disappear without manual reload
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setStreamNowTick(Date.now());
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Clean up current user's own abandoned live streams when entering LiveView
+  useEffect(() => {
+    if (!currentUserId) return;
+    void cleanupStaleLiveStreamsForActor({ uid: currentUserId, isAdmin: false });
+  }, [currentUserId]);
+
+  // Keep active host broadcast alive with a periodic heartbeat & end best-effort on tab/app close
+  useEffect(() => {
+    if (!currentUserId || !activeStream || activeStream.isStarter || !isHost || !activeStream.isLive) {
+      return;
+    }
+
+    const streamId = activeStream.id;
+    const heartbeat = window.setInterval(() => {
+      void updateDoc(doc(db, 'streams', streamId), {
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }, LIVE_HEARTBEAT_INTERVAL_MS);
+
+    const handlePageHide = () => {
+      void terminateStreamDocument(streamId);
+    };
+
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    return () => {
+      window.clearInterval(heartbeat);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+    };
+  }, [currentUserId, activeStream?.id, activeStream?.isStarter, activeStream?.isLive, isHost]);
 
   // Reset transient stream UI state when switching active stream & preload host profile avatar
   useEffect(() => {
@@ -668,7 +733,21 @@ export function LiveView({
     const cleanTitle = streamTitle.trim();
     if (!cleanTitle) return;
 
+    setGoLiveError(null);
     setCreatingStream(true);
+
+    const status = await refreshLiveServiceStatus(true);
+    if (!status || !status.zegocloud.configured) {
+      const blocked = Boolean(status?.authProxyBlocked) || (isNativeCapacitorApp() && !hasPublicApiBackend());
+      setGoLiveError(
+        blocked
+          ? 'Live streaming inside the standalone Android APK needs your public deployed backend URL. Deploy Kodax to Cloud Run and paste that URL once in Admin Oversight -> APK Server.'
+          : 'Live streaming server is currently unavailable. Check your internet connection or APK Server URL in Admin Oversight.'
+      );
+      setCreatingStream(false);
+      return;
+    }
+
     const zegoRoomId = `kodax_${currentUserId.slice(0, 8)}_${Date.now()}`;
 
     const streamPayload: Record<string, unknown> = {
@@ -706,6 +785,7 @@ export function LiveView({
     }
 
     try {
+      await cleanupStaleLiveStreamsForActor({ uid: currentUserId, isAdmin: false });
       await addDoc(collection(db, 'streams'), streamPayload);
       setStreamTitle('');
       setStreamSource('camera');
@@ -715,6 +795,7 @@ export function LiveView({
       setIsTournamentStream(false);
       setTournamentId('');
       setTournamentTitle('');
+      setGoLiveError(null);
       setGoLiveOpen(false);
       setActiveIndex(0);
     } catch (error) {
@@ -733,38 +814,15 @@ export function LiveView({
     setLiveNotice(null);
     setLiveRoomViewerCount(null);
     setActiveIndex(0);
+    setRawStreams((prev) => prev.filter((s) => s.id !== streamId));
 
-    try {
-      // Delete comments first while stream document still exists for host authorization checks
-      const commentsSnap = await getDocs(
-        query(collection(db, 'streams', streamId, 'comments'), limit(100))
-      );
-      if (!commentsSnap.empty) {
-        const batch = writeBatch(db);
-        commentsSnap.docs.forEach((commentDoc) => {
-          batch.delete(commentDoc.ref);
-        });
-        await batch.commit().catch(() => {});
-      }
-
-      await deleteDoc(doc(db, 'streams', streamId));
-    } catch (error) {
-      // Fallback: mark ended so client filter hides it immediately if delete fails
-      try {
-        await updateDoc(doc(db, 'streams', streamId), {
-          isLive: false,
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        handleFirestoreError(error, OperationType.DELETE, `streams/${streamId}`);
-      }
-    }
+    await terminateStreamDocument(streamId);
   };
 
   return (
-    <div className="relative h-dvh w-full overflow-hidden bg-[#0A0A0C] text-white select-none">
+    <div className="relative h-dvh w-full max-w-full overflow-hidden bg-[#0A0A0C] text-white select-none">
       {!activeStream ? (
-        <div className="relative h-full w-full flex flex-col justify-between p-4 bg-[#0A0A0C]">
+        <div className="relative h-full w-full flex flex-col justify-between px-4 pb-4 pt-[calc(1rem+env(safe-area-inset-top))] bg-[#0A0A0C]">
           <div className="flex items-center justify-between">
             {onExitLive ? (
               <button
@@ -898,7 +956,7 @@ export function LiveView({
           )}
 
           {/* Compact Top Overlay */}
-          <div className="relative z-20 px-3 pt-3 flex items-center justify-between gap-2">
+          <div className="relative z-20 px-3 pt-[calc(0.75rem+env(safe-area-inset-top))] flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               {onExitLive && (
                 <button
@@ -1024,18 +1082,24 @@ export function LiveView({
               <div className="inline-flex flex-wrap items-center gap-2 rounded-2xl bg-black/70 backdrop-blur-md border border-white/15 px-3 py-1.5 text-xs text-white/95 max-w-full">
                 <Radio className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span className="leading-snug">
-                  {liveNotice || 'Live video service is currently unavailable.'}
+                  {liveNotice ||
+                    (liveAuthProxyBlocked || (isNativeCapacitorApp() && !hasPublicApiBackend())
+                      ? 'APK Live requires your public deployed backend URL in Admin Oversight -> APK Server.'
+                      : 'Live video service is currently unavailable.')}
                 </span>
-                {liveServiceReady && hasRealZegoRoom && liveNotice && (
+                {hasRealZegoRoom && (!liveServiceReady || liveNotice) && (
                   <button
                     type="button"
+                    disabled={liveStatusChecking}
                     onClick={() => {
                       setLiveNotice(null);
-                      setLiveRetryNonce((n) => n + 1);
+                      void refreshLiveServiceStatus(true).then(() => {
+                        setLiveRetryNonce((n) => n + 1);
+                      });
                     }}
-                    className="px-2.5 py-1 rounded-full bg-white text-[#0A0A0C] text-[11px] font-bold hover:bg-zinc-200 transition-colors shrink-0"
+                    className="px-2.5 py-1 rounded-full bg-white text-[#0A0A0C] text-[11px] font-bold hover:bg-zinc-200 disabled:opacity-50 transition-colors shrink-0"
                   >
-                    Retry
+                    {liveStatusChecking ? 'Checking...' : 'Retry'}
                   </button>
                 )}
               </div>
@@ -1044,7 +1108,7 @@ export function LiveView({
 
           {/* Slim Upper-Right Stream Switcher */}
           {streams.length > 1 && (
-            <div className="absolute right-3 top-16 z-20 flex flex-col items-center gap-1">
+            <div className="absolute right-3 top-[calc(4rem+env(safe-area-inset-top))] z-20 flex flex-col items-center gap-1">
               <button
                 type="button"
                 onClick={() => setActiveIndex((i) => (i - 1 + streams.length) % streams.length)}
@@ -1163,6 +1227,31 @@ export function LiveView({
               </div>
 
               <form onSubmit={handleCreateStream} className="space-y-4">
+                {!liveServiceReady && !goLiveError && (
+                  <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 flex items-start justify-between gap-2">
+                    <span className="leading-relaxed">
+                      {liveAuthProxyBlocked || (isNativeCapacitorApp() && !hasPublicApiBackend())
+                        ? 'APK Live needs your public deployed backend URL (Admin Oversight -> APK Server) because private preview links block mobile apps.'
+                        : 'Live streaming backend is currently unreachable.'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={liveStatusChecking}
+                      onClick={() => void refreshLiveServiceStatus(true)}
+                      className="min-h-[30px] px-2.5 rounded-full bg-amber-900 text-white font-bold shrink-0 inline-flex items-center gap-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${liveStatusChecking ? 'animate-spin' : ''}`} />
+                      <span>Check</span>
+                    </button>
+                  </div>
+                )}
+
+                {goLiveError && (
+                  <div className="rounded-2xl bg-red-50 border border-red-200 p-3 text-xs font-medium text-red-700 leading-relaxed">
+                    {goLiveError}
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-sm font-medium text-zinc-600 mb-1.5">
                     Stream Title

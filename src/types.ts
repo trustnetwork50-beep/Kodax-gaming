@@ -138,6 +138,7 @@ export interface LiveStream {
   isLive: boolean;
   viewerCount: number;
   startedAtMs: number;
+  updatedAtMs?: number;
   isStarter?: boolean;
 }
 

@@ -36,6 +36,7 @@ import {
 import { getVideoPosterUrl, optimizeMediaDeliveryUrl } from '../utils/cloudinary';
 import { canStartDirectMessage, followUser, unfollowUser } from '../utils/follows';
 import { formatRelativeTime } from '../utils/media';
+import { extractTimestampMs, isStreamFreshlyLive } from '../utils/streams';
 import { getThoughtTheme } from '../utils/thoughtThemes';
 import { FeedVideoPlayer } from './FeedVideoPlayer';
 
@@ -204,6 +205,7 @@ export function FullScreenSearchModal({
     const unsubStreams = onSnapshot(
       query(collection(db, 'streams'), where('visibility', '==', 'public'), limit(25)),
       (snap) => {
+        const nowMs = Date.now();
         const list: LiveStream[] = snap.docs
           .map((d) => {
             const data = d.data();
@@ -224,9 +226,10 @@ export function FullScreenSearchModal({
                 data.startedAt && typeof data.startedAt.toMillis === 'function'
                   ? data.startedAt.toMillis()
                   : Date.now(),
+              updatedAtMs: extractTimestampMs(data.updatedAt),
             };
           })
-          .filter((s) => s.isLive && !s.id.startsWith('starter-stream-'));
+          .filter((s) => isStreamFreshlyLive(s, nowMs));
         setStreams(list);
       },
       () => {}
@@ -635,7 +638,7 @@ export function FullScreenSearchModal({
         animate={{ opacity: 1, y: 0 }}
         exit={{ opacity: 0, y: 12 }}
         transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-        className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden"
+        className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
       >
         {/* Instagram-style Sticky Search Header */}
         <div className="bg-white border-b border-black/10 shrink-0">

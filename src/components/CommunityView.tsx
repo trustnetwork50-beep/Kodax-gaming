@@ -344,13 +344,13 @@ function SwipeableChatRow({
                 src={message.mediaUrl}
                 controls
                 preload="metadata"
-                className="w-52 sm:w-60 h-9"
+                className="w-52 max-w-full sm:w-60 h-9"
               />
             </div>
           )}
 
           {message.text && (
-            <p className="text-[14.5px] leading-snug whitespace-pre-wrap break-words">
+            <p className="text-[14.5px] leading-snug whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
               {message.text}
             </p>
           )}
@@ -1742,7 +1742,7 @@ export function CommunityView({
         : `${activeTypers[0].displayName} +${activeTypers.length - 1} typing...`;
 
   return (
-    <div className="max-w-6xl mx-auto md:px-3 md:pt-2 pb-20 md:pb-2">
+    <div className="w-full max-w-6xl mx-auto md:px-3 md:pt-2 pb-20 md:pb-2 overflow-x-clip">
       <div className="h-[calc(100dvh-134px)] md:h-[calc(100dvh-138px)] bg-white md:border md:border-black/10 md:rounded-3xl md:shadow-sm overflow-hidden flex">
         {/* LEFT PANE: WhatsApp Chats List */}
         <aside
@@ -1939,16 +1939,16 @@ export function CommunityView({
 
         {/* RIGHT PANE: Maximized Active Conversation */}
         <section
-          className={`flex-1 flex flex-col min-w-0 ${
+          className={`flex-1 flex flex-col min-w-0 overflow-x-hidden ${
             activeChatId
-              ? 'fixed inset-0 z-50 h-dvh bg-white md:static md:inset-auto md:z-auto md:h-auto flex'
+              ? 'fixed inset-0 z-50 w-full h-dvh bg-white md:static md:inset-auto md:z-auto md:h-auto flex'
               : 'hidden md:flex'
           }`}
         >
           {activeChat && activeMeta ? (
             <>
               {/* Conversation Header */}
-              <div className="h-14 px-2.5 sm:px-4 bg-white border-b border-black/10 flex items-center justify-between gap-2.5 shrink-0">
+              <div className="h-[calc(3.5rem+env(safe-area-inset-top))] pt-[env(safe-area-inset-top)] px-2.5 sm:px-4 bg-white border-b border-black/10 flex items-center justify-between gap-2.5 shrink-0">
                 <div className="flex items-center gap-2 min-w-0">
                   <button
                     type="button"

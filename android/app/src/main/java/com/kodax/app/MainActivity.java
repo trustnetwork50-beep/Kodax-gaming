@@ -2,12 +2,16 @@ package com.kodax.app;
 
 import android.annotation.SuppressLint;
 import android.app.Dialog;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Message;
+import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -15,6 +19,14 @@ import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebChromeClient;
 
 public class MainActivity extends BridgeActivity {
+
+    private static String sanitizeUserAgent(String ua) {
+        if (ua == null || ua.isEmpty()) return "";
+        return ua
+            .replace("; wv)", ")")
+            .replace("; wv", "")
+            .replace("Version/4.0 ", "");
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -30,15 +42,23 @@ public class MainActivity extends BridgeActivity {
         }
 
         WebView webView = this.bridge.getWebView();
+        webView.setHorizontalScrollBarEnabled(false);
+        webView.setVerticalScrollBarEnabled(false);
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+
         WebSettings settings = webView.getSettings();
         settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setSupportMultipleWindows(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        settings.setDatabaseEnabled(true);
+        settings.setSupportZoom(false);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
 
-        // Remove "; wv" token so Google OAuth signInWithPopup works inside the APK WebView
-        String ua = settings.getUserAgentString();
-        if (ua != null) {
-            settings.setUserAgentString(ua.replace("; wv)", ")").replace("; wv", ""));
+        // Remove WebView markers so Google OAuth works inside the APK WebView
+        String cleanUa = sanitizeUserAgent(settings.getUserAgentString());
+        if (!cleanUa.isEmpty()) {
+            settings.setUserAgentString(cleanUa);
         }
 
         CookieManager cookieManager = CookieManager.getInstance();
@@ -58,18 +78,23 @@ public class MainActivity extends BridgeActivity {
                     WebSettings popupSettings = popupWebView.getSettings();
                     popupSettings.setJavaScriptEnabled(true);
                     popupSettings.setDomStorageEnabled(true);
+                    popupSettings.setDatabaseEnabled(true);
+                    popupSettings.setUseWideViewPort(true);
+                    popupSettings.setLoadWithOverviewMode(true);
                     popupSettings.setSupportMultipleWindows(true);
                     popupSettings.setJavaScriptCanOpenWindowsAutomatically(true);
-                    String popupUa = popupSettings.getUserAgentString();
-                    if (popupUa != null) {
-                        popupSettings.setUserAgentString(
-                            popupUa.replace("; wv)", ")").replace("; wv", "")
-                        );
+                    String popupUa = sanitizeUserAgent(popupSettings.getUserAgentString());
+                    if (!popupUa.isEmpty()) {
+                        popupSettings.setUserAgentString(popupUa);
                     }
 
                     CookieManager.getInstance().setAcceptThirdPartyCookies(popupWebView, true);
 
-                    Dialog popupDialog = new Dialog(MainActivity.this, android.R.style.Theme_Material_Light_NoActionBar);
+                    Dialog popupDialog = new Dialog(
+                        MainActivity.this,
+                        android.R.style.Theme_Material_Light_NoActionBar
+                    );
+                    popupDialog.setCancelable(true);
                     popupDialog.setContentView(
                         popupWebView,
                         new ViewGroup.LayoutParams(
@@ -78,7 +103,26 @@ public class MainActivity extends BridgeActivity {
                         )
                     );
 
-                    popupWebView.setWebViewClient(new WebViewClient());
+                    popupWebView.setWebViewClient(
+                        new WebViewClient() {
+                            @Override
+                            public boolean shouldOverrideUrlLoading(
+                                WebView wv,
+                                WebResourceRequest request
+                            ) {
+                                Uri url = request != null ? request.getUrl() : null;
+                                if (url == null) return false;
+                                String scheme = url.getScheme();
+                                if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                                    return false;
+                                }
+                                try {
+                                    startActivity(new Intent(Intent.ACTION_VIEW, url));
+                                } catch (Throwable ignored) {}
+                                return true;
+                            }
+                        }
+                    );
                     popupWebView.setWebChromeClient(
                         new WebChromeClient() {
                             @Override

@@ -74,7 +74,14 @@ import {
   UserProfile,
   VALIDATION_LIMITS,
 } from './types';
+import { setRuntimeApiBaseUrl } from './utils/api';
+import { clearIntegrationStatusCache } from './utils/cloudinary';
 import { formatRelativeTime } from './utils/media';
+import {
+  cleanupStaleLiveStreamsForActor,
+  extractTimestampMs,
+  isStreamFreshlyLive,
+} from './utils/streams';
 
 const ONBOARDING_GAMES = [
   'Free Fire',
@@ -197,6 +204,9 @@ function formatAuthError(err: unknown): string {
   }
   if (raw.includes('auth/requires-recent-login')) {
     return 'Please sign out and sign back in before continuing.';
+  }
+  if (raw.includes('auth/argument-error') || raw.includes('auth/internal-error')) {
+    return 'Google sign-in could not open in this window. Please try again or use Email & Password.';
   }
   return raw.replace(/^Firebase:\s*/i, '').replace(/\s*\(auth\/[^)]+\)\.?/i, '');
 }
@@ -492,6 +502,22 @@ function KodaxApp() {
     };
   }, [syncSignedInUserProfile]);
 
+  // Sync admin-configured public backend URL for standalone Android APKs
+  useEffect(() => {
+    const unsub = onSnapshot(
+      doc(db, 'appConfig', 'runtime'),
+      (snap) => {
+        const rawUrl = snap.exists() ? String(snap.data().apiBaseUrl || '') : '';
+        setRuntimeApiBaseUrl(rawUrl);
+        clearIntegrationStatusCache();
+      },
+      () => {
+        // Ignore optional runtime config read failure when offline
+      }
+    );
+    return unsub;
+  }, []);
+
   // Subscribe to personal activity notifications
   useEffect(() => {
     if (!authUser || !emailVerified) {
@@ -537,16 +563,38 @@ function KodaxApp() {
     return unsubscribe;
   }, [authUser, emailVerified]);
 
+  const [liveNowTick, setLiveNowTick] = useState(() => Date.now());
+  const cleanedStreamsKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setLiveNowTick(Date.now());
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Automatically purge ended or stale live streams once per verified session
+  useEffect(() => {
+    if (!authUser || !emailVerified) return;
+    const adminFlag = isAdminEmail(authUser.email);
+    const key = `${authUser.uid}:${adminFlag ? 'admin' : 'user'}`;
+    if (cleanedStreamsKeyRef.current === key) return;
+    cleanedStreamsKeyRef.current = key;
+    void cleanupStaleLiveStreamsForActor({ uid: authUser.uid, isAdmin: adminFlag });
+  }, [authUser, emailVerified]);
+
   // Subscribe to active public live streams for live notifications
   useEffect(() => {
     const q = query(
       collection(db, 'streams'),
       where('visibility', '==', 'public'),
-      limit(15)
+      orderBy('startedAt', 'desc'),
+      limit(20)
     );
     const unsub = onSnapshot(
       q,
       (snap) => {
+        const nowMs = Date.now();
         const active: LiveStream[] = snap.docs
           .map((d) => {
             const data = d.data();
@@ -567,9 +615,12 @@ function KodaxApp() {
                 data.startedAt && typeof data.startedAt.toMillis === 'function'
                   ? data.startedAt.toMillis()
                   : Date.now(),
+              updatedAtMs: extractTimestampMs(data.updatedAt),
             };
           })
-          .filter((s) => s.isLive && !s.id.startsWith('starter-stream-') && (!authUser || s.hostId !== authUser.uid));
+          .filter(
+            (s) => isStreamFreshlyLive(s, nowMs) && (!authUser || s.hostId !== authUser.uid)
+          );
         setLiveAlerts(active);
       },
       () => {}
@@ -582,8 +633,10 @@ function KodaxApp() {
     setAuthNotice(null);
     setAuthBusy(true);
     try {
-      await signInWithGoogle();
-      setAuthModalOpen(false);
+      const cred = await signInWithGoogle();
+      if (cred) {
+        setAuthModalOpen(false);
+      }
     } catch (err) {
       setAuthError(formatAuthError(err));
     } finally {
@@ -810,8 +863,9 @@ function KodaxApp() {
     }
   };
 
+  const freshLiveAlerts = liveAlerts.filter((s) => isStreamFreshlyLive(s, liveNowTick));
   const unreadCount = notifications.filter((n) => !n.read).length;
-  const totalAlertBadge = unreadCount > 0 ? unreadCount : liveAlerts.length;
+  const totalAlertBadge = unreadCount > 0 ? unreadCount : freshLiveAlerts.length;
   const isLiveFullscreen = activeTab === 'live';
   const verifiedUid = authUser && emailVerified ? authUser.uid : null;
   const isAdmin = Boolean(verifiedUid && isAdminEmail(authUser?.email));
@@ -835,7 +889,7 @@ function KodaxApp() {
 
   return (
     <div
-      className={`min-h-dvh transition-colors duration-200 ${
+      className={`min-h-dvh w-full max-w-full overflow-x-clip transition-colors duration-200 ${
         isLiveFullscreen
           ? 'bg-[#0A0A0C]'
           : 'kodax-canvas-bg text-[#0A0A0C]'
@@ -843,8 +897,8 @@ function KodaxApp() {
     >
       {/* Compact Sticky Top Bar (omitted on full-screen Live view) */}
       {!isLiveFullscreen && (
-        <header className="sticky top-0 z-30 border-x-0 border-t-0 rounded-none glass-surface transition-colors duration-200">
-          <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-30 w-full border-x-0 border-t-0 rounded-none glass-surface pt-[env(safe-area-inset-top)] transition-colors duration-200">
+          <div className="max-w-5xl mx-auto px-3 sm:px-4 h-14 flex items-center justify-between gap-2 sm:gap-4">
             {/* Brand Wordmark */}
             <button
               type="button"
@@ -919,7 +973,7 @@ function KodaxApp() {
                 className="relative min-h-[42px] min-w-[42px] rounded-full hover:bg-black/5 text-[#0A0A0C] flex items-center justify-center transition-colors"
               >
                 <Bell className="w-5 h-5" />
-                {(unreadCount > 0 || liveAlerts.length > 0) && (
+                {(unreadCount > 0 || freshLiveAlerts.length > 0) && (
                   <span
                     className={`absolute top-1.5 right-1.5 min-w-[16px] h-[16px] px-1 rounded-full text-[10px] font-bold flex items-center justify-center font-mono-nums ${
                       unreadCount > 0 ? 'bg-red-600 text-white' : 'bg-[#0A0A0C] text-white'
@@ -983,7 +1037,7 @@ function KodaxApp() {
       )}
 
       {/* Active Destination View */}
-      <main>
+      <main className="w-full max-w-full overflow-x-clip">
         {activeTab === 'home' && (
           <HomeFeedView
             currentUserId={verifiedUid}
@@ -995,7 +1049,10 @@ function KodaxApp() {
                 setAuthModalOpen(true);
               }
             }}
-            onNavigateLive={() => setActiveTab('live')}
+            onNavigateLive={(streamId) => {
+              if (streamId) setRequestedStreamId(streamId);
+              setActiveTab('live');
+            }}
             onStartDirectChat={(gamer) => {
               setRequestedDmUser(gamer);
               setActiveTab('community');
@@ -1119,7 +1176,7 @@ function KodaxApp() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 20 }}
             transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden"
+            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
           >
             <div className="h-14 px-4 border-b border-black/10 bg-white/95 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2">
@@ -1151,13 +1208,13 @@ function KodaxApp() {
             <div className="flex-1 overflow-y-auto px-4 py-4">
               <div className="max-w-xl mx-auto space-y-6 pb-10">
                 {/* Active Live Streams */}
-                {liveAlerts.length > 0 && (
+                {freshLiveAlerts.length > 0 && (
                   <div className="space-y-2.5">
                     <p className="text-xs font-bold uppercase tracking-wider text-zinc-500">
                       Live Now
                     </p>
                     <div className="space-y-2">
-                      {liveAlerts.map((stream) => (
+                      {freshLiveAlerts.map((stream) => (
                         <button
                           key={stream.id}
                           type="button"
@@ -1322,7 +1379,7 @@ function KodaxApp() {
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: 24 }}
             transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden"
+            className="fixed inset-0 z-50 bg-white flex flex-col w-full h-dvh overflow-hidden pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
           >
             <div className="h-14 px-4 border-b border-black/10 flex items-center justify-between shrink-0">
               <div className="flex items-center gap-2">
