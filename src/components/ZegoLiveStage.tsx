@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ZegoExpressEngine } from 'zego-express-engine-webrtc';
 import {
+  Columns2,
   Mic,
   MicOff,
   MonitorUp,
@@ -51,6 +52,13 @@ export function ZegoLiveStage({
   const publishedStreamIdRef = useRef<string | null>(null);
   const playingStreamIdRef = useRef<string | null>(null);
 
+  // Split-screen refs so camera flip & cam mute update live canvas without dropping game screen
+  const splitExtraCleanupRef = useRef<(() => void) | null>(null);
+  const splitCamStreamRef = useRef<MediaStream | null>(null);
+  const splitCamVideoRef = useRef<HTMLVideoElement | null>(null);
+  const splitCamOffRef = useRef(false);
+  const splitFacingRef = useRef<'user' | 'environment'>('user');
+
   const onStatusChangeRef = useRef(onStatusChange);
   const onViewerCountChangeRef = useRef(onViewerCountChange);
   onStatusChangeRef.current = onStatusChange;
@@ -74,6 +82,14 @@ export function ZegoLiveStage({
   }, [initialMuted, roomId]);
 
   useEffect(() => {
+    splitCamOffRef.current = camOff;
+  }, [camOff]);
+
+  useEffect(() => {
+    splitFacingRef.current = facingMode;
+  }, [facingMode]);
+
+  useEffect(() => {
     let cancelled = false;
 
     const cleanupEngine = async () => {
@@ -82,12 +98,24 @@ export function ZegoLiveStage({
       const nativeSession = nativeScreenSessionRef.current;
       const pubId = publishedStreamIdRef.current;
       const playId = playingStreamIdRef.current;
+      const extraCleanup = splitExtraCleanupRef.current;
 
       publishedStreamIdRef.current = null;
       playingStreamIdRef.current = null;
       localStreamRef.current = null;
       nativeScreenSessionRef.current = null;
       engineRef.current = null;
+      splitExtraCleanupRef.current = null;
+      splitCamStreamRef.current = null;
+      splitCamVideoRef.current = null;
+
+      if (extraCleanup) {
+        try {
+          extraCleanup();
+        } catch {
+          // Ignore split cleanup error
+        }
+      }
 
       if (videoRef.current) {
         videoRef.current.srcObject = null;
@@ -134,7 +162,7 @@ export function ZegoLiveStage({
 
     const startStage = async () => {
       const user = auth.currentUser;
-      if (!user || !roomId) return;
+      if (!user || !roomId || !userId) return;
 
       setDevicePrompt(null);
       setHasActiveVideo(false);
@@ -154,14 +182,14 @@ export function ZegoLiveStage({
           }),
         });
 
-        const data = (await res.json()) as {
+        const data = (await res.json().catch(() => ({}))) as {
           appId?: number;
           token?: string;
           error?: string;
         };
 
         if (!res.ok || !data.appId || !data.token) {
-          throw new Error('Live broadcast service is not ready yet.');
+          throw new Error(data.error || 'Live broadcast service is not ready yet.');
         }
 
         if (cancelled) return;
@@ -172,11 +200,24 @@ export function ZegoLiveStage({
           `wss://webliveroom${appId}-api-bak.zegocloud.com/ws`,
         ];
 
-        const zg = new ZegoExpressEngine(appId, servers, { scenario: 2 });
+        try {
+          ZegoExpressEngine.presetLogConfig({
+            logLevel: 'disable',
+            remoteLogLevel: 'disable',
+          });
+        } catch {
+          // Ignore pre-init logger config error
+        }
+
+        // ZegoScenario.Broadcast = 8 (valid live streaming scenario in v3.13.0)
+        const zg = new ZegoExpressEngine(appId, servers, { scenario: 8 });
         engineRef.current = zg;
 
         try {
-          zg.setLogConfig({ logLevel: 'disable' });
+          zg.setLogConfig({
+            logLevel: 'disable',
+            remoteLogLevel: 'disable',
+          });
         } catch {
           // Ignore logger config error
         }
@@ -267,7 +308,234 @@ export function ZegoLiveStage({
           let localStream: MediaStream | null = null;
           let audioOnlyFallback = false;
 
-          if (activeSource === 'screen') {
+          if (activeSource === 'split') {
+            // Optional 50/50 Split-Screen: Top half = Camera, Bottom half = Game / Screen
+            let camStream: MediaStream | null = null;
+            let micStream: MediaStream | null = null;
+            let screenStream: MediaStream | null = null;
+            let splitInterval: number | null = null;
+            let audioCtx: AudioContext | null = null;
+
+            const stopSplitResources = () => {
+              if (splitInterval !== null) {
+                window.clearInterval(splitInterval);
+                splitInterval = null;
+              }
+              if (camStream) {
+                camStream.getTracks().forEach((t) => t.stop());
+                camStream = null;
+              }
+              if (splitCamStreamRef.current) {
+                splitCamStreamRef.current.getTracks().forEach((t) => t.stop());
+                splitCamStreamRef.current = null;
+              }
+              if (micStream) {
+                micStream.getTracks().forEach((t) => t.stop());
+                micStream = null;
+              }
+              if (screenStream) {
+                screenStream.getTracks().forEach((t) => t.stop());
+                screenStream = null;
+              }
+              if (audioCtx) {
+                void audioCtx.close().catch(() => {});
+                audioCtx = null;
+              }
+            };
+
+            try {
+              // 1. Capture Player Camera
+              try {
+                camStream = await navigator.mediaDevices.getUserMedia({
+                  video: { facingMode: splitFacingRef.current, width: { ideal: 720 }, height: { ideal: 640 } },
+                  audio: false,
+                });
+                splitCamStreamRef.current = camStream;
+              } catch {
+                camStream = null;
+                audioOnlyFallback = true;
+              }
+
+              // 2. Capture Mic Audio (optional)
+              try {
+                micStream = await navigator.mediaDevices.getUserMedia({
+                  audio: true,
+                  video: false,
+                });
+              } catch {
+                micStream = null;
+              }
+
+              // 3. Capture Game / Screen Share
+              if (isNativeAndroidScreenShareSupported()) {
+                const session = await startNativeScreenShareSession({
+                  includeAudio: !initialMuted,
+                  onEnded: () => {
+                    if (!cancelled) {
+                      setDevicePrompt('Game screen sharing stopped. Tap Retry Split Live or switch mode.');
+                      setHasActiveVideo(false);
+                    }
+                  },
+                });
+                nativeScreenSessionRef.current = session;
+                screenStream = session.stream;
+              } else {
+                screenStream = await navigator.mediaDevices.getDisplayMedia({
+                  video: { frameRate: { ideal: 30 } },
+                  audio: !initialMuted,
+                });
+              }
+
+              if (cancelled || !screenStream) {
+                stopSplitResources();
+                return;
+              }
+
+              // 4. Composite 50/50 vertical canvas (720x1280)
+              const canvas = document.createElement('canvas');
+              canvas.width = 720;
+              canvas.height = 1280;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) {
+                stopSplitResources();
+                throw new Error('Unable to initialize split-screen video.');
+              }
+
+              const camVideo = document.createElement('video');
+              camVideo.muted = true;
+              camVideo.playsInline = true;
+              camVideo.autoplay = true;
+              if (camStream) {
+                camVideo.srcObject = camStream;
+                void camVideo.play().catch(() => {});
+              }
+              splitCamVideoRef.current = camVideo;
+
+              const screenVideo = document.createElement('video');
+              screenVideo.muted = true;
+              screenVideo.playsInline = true;
+              screenVideo.autoplay = true;
+              screenVideo.srcObject = screenStream;
+              void screenVideo.play().catch(() => {});
+
+              const halfH = 638;
+              const dividerH = 4;
+              const bottomY = halfH + dividerH;
+              const bottomH = canvas.height - bottomY;
+
+              const drawSplitFrame = () => {
+                ctx.fillStyle = '#0A0A0C';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                // TOP HALF: Player Camera (cover crop)
+                if (!splitCamOffRef.current && camVideo.readyState >= 2 && camVideo.videoWidth > 0) {
+                  const vw = camVideo.videoWidth;
+                  const vh = camVideo.videoHeight;
+                  const scale = Math.max(canvas.width / vw, halfH / vh);
+                  const dw = vw * scale;
+                  const dh = vh * scale;
+                  const dx = (canvas.width - dw) / 2;
+                  const dy = (halfH - dh) / 2;
+
+                  ctx.save();
+                  ctx.beginPath();
+                  ctx.rect(0, 0, canvas.width, halfH);
+                  ctx.clip();
+                  if (splitFacingRef.current === 'user') {
+                    ctx.translate(canvas.width, 0);
+                    ctx.scale(-1, 1);
+                  }
+                  ctx.drawImage(camVideo, dx, dy, dw, dh);
+                  ctx.restore();
+                } else {
+                  ctx.fillStyle = '#141418';
+                  ctx.fillRect(0, 0, canvas.width, halfH);
+                  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+                  ctx.font = 'bold 26px sans-serif';
+                  ctx.textAlign = 'center';
+                  ctx.fillText(
+                    splitCamOffRef.current ? 'Camera Paused' : 'Player Camera',
+                    canvas.width / 2,
+                    halfH / 2
+                  );
+                }
+
+                // DIVIDER BAR
+                ctx.fillStyle = 'rgba(255,255,255,0.28)';
+                ctx.fillRect(0, halfH, canvas.width, dividerH);
+
+                // BOTTOM HALF: Game / Screen Share (contain fit so full HUD stays visible)
+                ctx.fillStyle = '#000000';
+                ctx.fillRect(0, bottomY, canvas.width, bottomH);
+                if (screenVideo.readyState >= 2 && screenVideo.videoWidth > 0) {
+                  const sw = screenVideo.videoWidth;
+                  const sh = screenVideo.videoHeight;
+                  const scale = Math.min(canvas.width / sw, bottomH / sh);
+                  const dw = sw * scale;
+                  const dh = sh * scale;
+                  const dx = (canvas.width - dw) / 2;
+                  const dy = bottomY + (bottomH - dh) / 2;
+                  ctx.drawImage(screenVideo, dx, dy, dw, dh);
+                }
+              };
+
+              drawSplitFrame();
+              splitInterval = window.setInterval(drawSplitFrame, 40);
+
+              const composedStream = canvas.captureStream(25);
+              const micTrack = micStream?.getAudioTracks()[0];
+              const screenTrackAudio = screenStream.getAudioTracks()[0];
+
+              if (micTrack && screenTrackAudio) {
+                try {
+                  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+                  audioCtx = new AudioCtx();
+                  const dest = audioCtx.createMediaStreamDestination();
+                  audioCtx.createMediaStreamSource(new MediaStream([micTrack])).connect(dest);
+                  audioCtx.createMediaStreamSource(new MediaStream([screenTrackAudio])).connect(dest);
+                  dest.stream.getAudioTracks().forEach((t) => composedStream.addTrack(t));
+                } catch {
+                  composedStream.addTrack(micTrack);
+                }
+              } else if (micTrack) {
+                composedStream.addTrack(micTrack);
+              } else if (screenTrackAudio) {
+                composedStream.addTrack(screenTrackAudio);
+              }
+
+              const screenVidTrack = screenStream.getVideoTracks()[0];
+              if (screenVidTrack) {
+                screenVidTrack.onended = () => {
+                  if (!cancelled) {
+                    setDevicePrompt('Game screen sharing stopped. Tap Retry Split Live or switch mode.');
+                    setHasActiveVideo(false);
+                  }
+                };
+              }
+
+              splitExtraCleanupRef.current = stopSplitResources;
+              localStream = await zg.createStream({
+                custom: {
+                  source: composedStream,
+                  bitrate: 1800,
+                  videoOptimizationMode: 'motion',
+                },
+              });
+            } catch {
+              stopSplitResources();
+              if (nativeScreenSessionRef.current) {
+                await nativeScreenSessionRef.current.stop();
+                nativeScreenSessionRef.current = null;
+              }
+              if (!cancelled) {
+                setDevicePrompt(
+                  'Allow screen sharing (and camera if available) for Split Cam + Game mode, or switch to Camera / Screenshare.'
+                );
+                onStatusChangeRef.current?.('connected');
+              }
+              return;
+            }
+          } else if (activeSource === 'screen') {
             if (isNativeAndroidScreenShareSupported()) {
               try {
                 const session = await startNativeScreenShareSession({
@@ -364,7 +632,13 @@ export function ZegoLiveStage({
           }
 
           if (cancelled || !localStream) {
-            localStream?.getTracks().forEach((t) => t.stop());
+            if (localStream) {
+              try {
+                zg.destroyStream(localStream);
+              } catch {
+                localStream.getTracks().forEach((t) => t.stop());
+              }
+            }
             return;
           }
 
@@ -441,23 +715,53 @@ export function ZegoLiveStage({
   };
 
   const handleToggleCam = () => {
+    const next = !camOff;
+    if (activeSource === 'split') {
+      splitCamOffRef.current = next;
+      splitCamStreamRef.current?.getVideoTracks().forEach((t) => {
+        t.enabled = !next;
+      });
+      setCamOff(next);
+      return;
+    }
+
     const zg = engineRef.current;
     const stream = localStreamRef.current;
     if (!zg || !stream) return;
-    const next = !camOff;
     zg.mutePublishStreamVideo(stream, next);
     setCamOff(next);
     setHasActiveVideo(!next && stream.getVideoTracks().length > 0);
   };
 
   const handleSwitchCamera = async () => {
+    const nextFacing = facingMode === 'user' ? 'environment' : 'user';
+    if (activeSource === 'split') {
+      try {
+        const nextCam = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: nextFacing, width: { ideal: 720 }, height: { ideal: 640 } },
+          audio: false,
+        });
+        splitCamStreamRef.current?.getTracks().forEach((t) => t.stop());
+        splitCamStreamRef.current = nextCam;
+        if (splitCamVideoRef.current) {
+          splitCamVideoRef.current.srcObject = nextCam;
+          void splitCamVideoRef.current.play().catch(() => {});
+        }
+        splitFacingRef.current = nextFacing;
+        setFacingMode(nextFacing);
+      } catch {
+        // Ignore if device only has one camera
+      }
+      return;
+    }
+
     const zg = engineRef.current;
     const stream = localStreamRef.current;
     if (!zg || !stream) return;
-    const nextFront = facingMode !== 'user';
+    const nextFront = nextFacing === 'user';
     try {
       await zg.useFrontCamera(stream, nextFront);
-      setFacingMode(nextFront ? 'user' : 'environment');
+      setFacingMode(nextFacing);
     } catch {
       // Fallback: ignore if device only has one camera
     }
@@ -487,7 +791,9 @@ export function ZegoLiveStage({
         playsInline
         muted={isHost ? true : audienceMuted}
         className={`w-full h-full transition-opacity duration-300 ${
-          activeSource === 'screen' ? 'object-contain bg-black' : 'object-cover'
+          activeSource === 'screen' || activeSource === 'split'
+            ? 'object-contain bg-black'
+            : 'object-cover'
         } ${hasActiveVideo ? 'opacity-100' : 'opacity-0 pointer-events-none'} ${
           isHost && activeSource === 'camera' && facingMode === 'user' ? 'scale-x-[-1]' : ''
         }`}
@@ -498,7 +804,9 @@ export function ZegoLiveStage({
         <div className="absolute inset-0 z-20 flex items-center justify-center p-6 bg-black/55 backdrop-blur-md">
           <div className="max-w-sm w-full rounded-3xl bg-white text-[#0A0A0C] p-6 text-center space-y-4 shadow-2xl">
             <div className="w-12 h-12 mx-auto rounded-2xl bg-[#0A0A0C] text-white flex items-center justify-center">
-              {activeSource === 'screen' ? (
+              {activeSource === 'split' ? (
+                <Columns2 className="w-6 h-6" />
+              ) : activeSource === 'screen' ? (
                 <MonitorUp className="w-6 h-6" />
               ) : (
                 <Video className="w-6 h-6" />
@@ -506,7 +814,11 @@ export function ZegoLiveStage({
             </div>
             <div className="space-y-1.5">
               <h3 className="font-display text-lg font-bold">
-                {activeSource === 'screen' ? 'Screen Share Access' : 'Camera & Mic Access'}
+                {activeSource === 'split'
+                  ? 'Split Cam + Game Access'
+                  : activeSource === 'screen'
+                    ? 'Screen Share Access'
+                    : 'Camera & Mic Access'}
               </h3>
               <p className="text-sm text-zinc-600 leading-relaxed">{devicePrompt}</p>
             </div>
@@ -517,9 +829,15 @@ export function ZegoLiveStage({
                 className="w-full min-h-[46px] rounded-full bg-[#0A0A0C] text-white text-sm font-bold inline-flex items-center justify-center gap-2 hover:bg-zinc-800 transition-colors"
               >
                 <RefreshCw className="w-4 h-4" />
-                <span>{activeSource === 'screen' ? 'Retry Screen Share' : 'Enable & Retry'}</span>
+                <span>
+                  {activeSource === 'split'
+                    ? 'Retry Split Live'
+                    : activeSource === 'screen'
+                      ? 'Retry Screen Share'
+                      : 'Enable & Retry'}
+                </span>
               </button>
-              {activeSource === 'screen' && (
+              {activeSource !== 'camera' && (
                 <button
                   type="button"
                   onClick={() => handleSwitchSource('camera')}
@@ -550,7 +868,7 @@ export function ZegoLiveStage({
             {micMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
           </button>
 
-          {activeSource === 'camera' && (
+          {(activeSource === 'camera' || activeSource === 'split') && (
             <button
               type="button"
               onClick={handleToggleCam}
@@ -565,7 +883,7 @@ export function ZegoLiveStage({
             </button>
           )}
 
-          {activeSource === 'camera' && (
+          {(activeSource === 'camera' || activeSource === 'split') && (
             <button
               type="button"
               onClick={() => void handleSwitchCamera()}
@@ -575,6 +893,26 @@ export function ZegoLiveStage({
               <SwitchCamera className="w-4 h-4" />
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() =>
+              handleSwitchSource(activeSource === 'split' ? 'camera' : 'split')
+            }
+            aria-label={
+              activeSource === 'split' ? 'Switch to camera only' : 'Split camera and game screen'
+            }
+            title={
+              activeSource === 'split' ? 'Camera only' : 'Split Cam + Game'
+            }
+            className={`w-10 h-10 rounded-full backdrop-blur-xl border flex items-center justify-center transition-colors ${
+              activeSource === 'split'
+                ? 'bg-white border-white text-[#0A0A0C]'
+                : 'bg-black/50 border-white/20 text-white hover:bg-black/75'
+            }`}
+          >
+            <Columns2 className="w-4 h-4" />
+          </button>
 
           <button
             type="button"

@@ -13,6 +13,7 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -55,6 +56,7 @@ import {
   ChatMessage,
   ChatMessageType,
   ChatThread,
+  ChatTyping,
   GamerDirectoryEntry,
   UserProfile,
   VALIDATION_LIMITS,
@@ -118,6 +120,7 @@ interface SwipeableChatRowProps {
   message: ChatMessage;
   isMine: boolean;
   isGroup: boolean;
+  isViewed?: boolean;
   onSwipeReply: (msg: ChatMessage) => void;
   onLongPress: (msg: ChatMessage) => void;
   onOpenImage: (url: string) => void;
@@ -127,6 +130,7 @@ function SwipeableChatRow({
   message,
   isMine,
   isGroup,
+  isViewed = false,
   onSwipeReply,
   onLongPress,
   onOpenImage,
@@ -187,7 +191,7 @@ function SwipeableChatRow({
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button === 2) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest('audio, video')) return;
+    if (target?.closest('audio, video, button')) return;
     longPressFiredRef.current = false;
     clearLongPress();
     const startX = e.clientX;
@@ -253,18 +257,28 @@ function SwipeableChatRow({
         className={`flex items-end gap-1.5 ${isMine ? 'justify-end' : 'justify-start'}`}
       >
         {!isMine && isGroup && (
-          <div className="w-6 h-6 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-[9px] font-bold shrink-0 overflow-hidden mb-0.5">
-            {message.senderAvatar ? (
+          message.senderAvatar ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenImage(message.senderAvatar!);
+              }}
+              aria-label={`View ${message.senderName} profile picture`}
+              className="w-6 h-6 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-[9px] font-bold shrink-0 overflow-hidden mb-0.5 cursor-zoom-in"
+            >
               <img
                 src={message.senderAvatar}
                 alt={message.senderName}
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />
-            ) : (
-              message.senderName.slice(0, 2).toUpperCase()
-            )}
-          </div>
+            </button>
+          ) : (
+            <div className="w-6 h-6 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-[9px] font-bold shrink-0 overflow-hidden mb-0.5">
+              {message.senderName.slice(0, 2).toUpperCase()}
+            </div>
+          )
         )}
 
         <div
@@ -348,7 +362,12 @@ function SwipeableChatRow({
           >
             {message.editedAtMs && <span className="italic opacity-80">edited</span>}
             <span>{formatChatTime(message.createdAtMs)}</span>
-            {isMine && <CheckCheck className="w-3 h-3 text-emerald-400" />}
+            {isMine &&
+              (isViewed ? (
+                <CheckCheck className="w-3.5 h-3.5 text-white" aria-label="Viewed" />
+              ) : (
+                <Check className="w-3.5 h-3.5 text-zinc-400" aria-label="Sent" />
+              ))}
           </div>
         </div>
       </div>
@@ -374,9 +393,12 @@ export function CommunityView({
   const [filterTab, setFilterTab] = useState<ChatFilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  // Active conversation messages & members
+  // Active conversation messages, members & typing presence
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [pendingMessageIds, setPendingMessageIds] = useState<Set<string>>(new Set());
   const [chatMembers, setChatMembers] = useState<ChatMember[]>([]);
+  const [typingRecords, setTypingRecords] = useState<ChatTyping[]>([]);
+  const [typingNowTick, setTypingNowTick] = useState(() => Date.now());
   const [msgText, setMsgText] = useState('');
   const [sendingMsg, setSendingMsg] = useState(false);
   const [replyingTo, setReplyingTo] = useState<ChatMessage | null>(null);
@@ -428,6 +450,10 @@ export function CommunityView({
   const audioStreamRef = useRef<MediaStream | null>(null);
   const recordTimerRef = useRef<number | null>(null);
   const discardAudioRef = useRef(false);
+  const lastMarkedReadRef = useRef<{ chatId: string; ts: number }>({ chatId: '', ts: 0 });
+  const typingTimeoutRef = useRef<number | null>(null);
+  const lastTypingSentAtRef = useRef<number>(0);
+  const isTypingSentRef = useRef<boolean>(false);
 
   // Subscribe to gamer directory (for 1-on-1 DMs & peer display names)
   useEffect(() => {
@@ -669,8 +695,12 @@ export function CommunityView({
     const unsubMsgs = onSnapshot(
       msgQuery,
       (snap) => {
+        const nextPending = new Set<string>();
         const list: ChatMessage[] = snap.docs.map((d) => {
           const data = d.data();
+          if (d.metadata.hasPendingWrites || !data.createdAt) {
+            nextPending.add(d.id);
+          }
           return {
             id: d.id,
             chatId: activeChatId,
@@ -694,6 +724,7 @@ export function CommunityView({
                 : undefined,
           };
         });
+        setPendingMessageIds(nextPending);
         setMessages(list);
       },
       (error) => {
@@ -737,9 +768,150 @@ export function CommunityView({
     };
   }, [activeChatId, currentUserId]);
 
+  // Subscribe to typing indicators for active chat when user is a participant
+  const isActiveChatParticipant = Boolean(
+    activeChat && currentUserId && activeChat.participantIds.includes(currentUserId)
+  );
+
+  useEffect(() => {
+    if (!activeChatId || !currentUserId || !isActiveChatParticipant) {
+      setTypingRecords([]);
+      return;
+    }
+
+    const typingQuery = query(collection(db, 'chats', activeChatId, 'typing'), limit(10));
+    const unsubTyping = onSnapshot(
+      typingQuery,
+      (snap) => {
+        const list: ChatTyping[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            userId: String(data.userId || d.id),
+            chatId: activeChatId,
+            displayName: String(data.displayName || 'Player'),
+            isTyping: Boolean(data.isTyping),
+            updatedAtMs:
+              data.updatedAt && typeof data.updatedAt.toMillis === 'function'
+                ? data.updatedAt.toMillis()
+                : Date.now(),
+          };
+        });
+        setTypingRecords(list);
+        setTypingNowTick(Date.now());
+      },
+      () => {
+        // Ignore transient typing listener errors
+      }
+    );
+
+    return () => {
+      unsubTyping();
+    };
+  }, [activeChatId, currentUserId, isActiveChatParticipant]);
+
+  // Expire stale typing states locally after 6s
+  useEffect(() => {
+    if (!typingRecords.some((t) => t.isTyping)) return;
+    const interval = window.setInterval(() => {
+      setTypingNowTick(Date.now());
+    }, 2000);
+    return () => window.clearInterval(interval);
+  }, [typingRecords]);
+
+  // Mark active chat as read so sender sees white checkmarks when viewed
+  useEffect(() => {
+    if (!activeChatId || !currentUserId || !isActiveChatParticipant) return;
+    const latestOtherMsgTs = messages.reduce((max, m) => {
+      if (m.senderId === currentUserId) return max;
+      return Math.max(max, m.createdAtMs);
+    }, 0);
+    const myMember = chatMembers.find((m) => m.userId === currentUserId);
+    const myLastReadMs = myMember?.lastReadAtMs ?? 0;
+
+    const alreadyMarkedSameChat =
+      lastMarkedReadRef.current.chatId === activeChatId &&
+      lastMarkedReadRef.current.ts >= latestOtherMsgTs &&
+      latestOtherMsgTs <= myLastReadMs;
+
+    const needsReadSync =
+      lastMarkedReadRef.current.chatId !== activeChatId ||
+      (latestOtherMsgTs > 0 && latestOtherMsgTs > myLastReadMs && latestOtherMsgTs > lastMarkedReadRef.current.ts);
+
+    if (!needsReadSync || alreadyMarkedSameChat) return;
+
+    lastMarkedReadRef.current = {
+      chatId: activeChatId,
+      ts: Math.max(latestOtherMsgTs, Date.now()),
+    };
+
+    void updateDoc(doc(db, 'chats', activeChatId, 'members', currentUserId), {
+      lastReadAt: serverTimestamp(),
+    }).catch(() => {
+      // Ignore if member doc hasn't propagated yet
+    });
+  }, [activeChatId, currentUserId, isActiveChatParticipant, messages, chatMembers]);
+
+  const publishTypingStatus = (chatId: string, typing: boolean) => {
+    if (!currentUserId || !profile || !chatId) return;
+    if (typing) {
+      lastTypingSentAtRef.current = Date.now();
+      isTypingSentRef.current = true;
+    } else {
+      isTypingSentRef.current = false;
+    }
+    const safeName = (profile.displayName || 'Player').slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX);
+    void setDoc(doc(db, 'chats', chatId, 'typing', currentUserId), {
+      userId: currentUserId,
+      chatId,
+      displayName: safeName,
+      isTyping: typing,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  };
+
+  const clearTypingPresence = (chatId: string | null) => {
+    if (typingTimeoutRef.current !== null) {
+      window.clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (chatId && isTypingSentRef.current) {
+      publishTypingStatus(chatId, false);
+    } else {
+      isTypingSentRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      clearTypingPresence(activeChatId);
+    };
+  }, [activeChatId]);
+
+  const handleMessageInputChange = (nextValue: string) => {
+    setMsgText(nextValue);
+    if (!activeChatId || !isActiveChatParticipant) return;
+
+    if (nextValue.trim().length > 0) {
+      if (typingTimeoutRef.current !== null) {
+        window.clearTimeout(typingTimeoutRef.current);
+      }
+      if (!isTypingSentRef.current || Date.now() - lastTypingSentAtRef.current >= 3200) {
+        publishTypingStatus(activeChatId, true);
+      }
+      typingTimeoutRef.current = window.setTimeout(() => {
+        typingTimeoutRef.current = null;
+        if (isTypingSentRef.current) {
+          publishTypingStatus(activeChatId, false);
+        }
+      }, 2800);
+    } else {
+      clearTypingPresence(activeChatId);
+    }
+  };
+
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, activeChatId]);
+  }, [messages.length, activeChatId, typingRecords.length]);
 
   const resolveChatMeta = (chat: ChatThread) => {
     if (chat.type === 'group') {
@@ -1432,6 +1604,7 @@ export function CommunityView({
     setMediaError(null);
     setStickerTrayOpen(false);
     setAttachMenuOpen(false);
+    clearTypingPresence(activeChat.id);
     setSendingMsg(true);
     try {
       if (editingMessage) {
@@ -1550,6 +1723,23 @@ export function CommunityView({
 
   const activeMeta = activeChat ? resolveChatMeta(activeChat) : null;
   const isParticipant = activeChat ? activeChat.participantIds.includes(currentUserId) : false;
+  const maxOtherReadAtMs = chatMembers
+    .filter((m) => m.userId !== currentUserId)
+    .reduce((max, m) => Math.max(max, m.lastReadAtMs), 0);
+  const activeTypers = typingRecords.filter(
+    (t) =>
+      t.userId !== currentUserId &&
+      t.isTyping &&
+      typingNowTick - t.updatedAtMs < 6500
+  );
+  const typingStatusText =
+    activeTypers.length === 0
+      ? null
+      : activeTypers.length === 1
+        ? activeChat?.type === 'direct'
+          ? 'typing...'
+          : `${activeTypers[0].displayName} is typing...`
+        : `${activeTypers[0].displayName} +${activeTypers.length - 1} typing...`;
 
   return (
     <div className="max-w-6xl mx-auto md:px-3 md:pt-2 pb-20 md:pb-2">
@@ -1678,6 +1868,30 @@ export function CommunityView({
                       selected ? 'bg-zinc-100' : 'hover:bg-zinc-50'
                     }`}
                   >
+                    {meta.avatarUrl ? (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedImageUrl(meta.avatarUrl!)}
+                        aria-label={`View ${meta.title} profile picture`}
+                        className="w-12 h-12 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-sm font-bold shrink-0 overflow-hidden cursor-zoom-in"
+                      >
+                        <img
+                          src={meta.avatarUrl}
+                          alt={meta.title}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+                      </button>
+                    ) : (
+                      <div className="w-12 h-12 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-sm font-bold shrink-0 overflow-hidden">
+                        {thread.type === 'group' ? (
+                          <Users className="w-5 h-5" />
+                        ) : (
+                          meta.initials
+                        )}
+                      </div>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => {
@@ -1687,23 +1901,8 @@ export function CommunityView({
                           setActiveChatId(thread.id);
                         }
                       }}
-                      className="flex-1 min-w-0 flex items-center gap-3.5 text-left"
+                      className="flex-1 min-w-0 flex items-center text-left"
                     >
-                      <div className="w-12 h-12 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-sm font-bold shrink-0 overflow-hidden">
-                        {meta.avatarUrl ? (
-                          <img
-                            src={meta.avatarUrl}
-                            alt={meta.title}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
-                          />
-                        ) : thread.type === 'group' ? (
-                          <Users className="w-5 h-5" />
-                        ) : (
-                          meta.initials
-                        )}
-                      </div>
-
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-display text-base font-bold text-[#0A0A0C] truncate">
@@ -1766,28 +1965,43 @@ export function CommunityView({
                     <ArrowLeft className="w-5 h-5" />
                   </button>
 
-                  <div className="w-9 h-9 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
-                    {activeMeta.avatarUrl ? (
+                  {activeMeta.avatarUrl ? (
+                    <button
+                      type="button"
+                      onClick={() => setExpandedImageUrl(activeMeta.avatarUrl!)}
+                      aria-label={`View ${activeMeta.title} profile picture`}
+                      className="w-9 h-9 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden cursor-zoom-in"
+                    >
                       <img
                         src={activeMeta.avatarUrl}
                         alt={activeMeta.title}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
-                    ) : activeChat.type === 'group' ? (
-                      <Users className="w-4 h-4" />
-                    ) : (
-                      activeMeta.initials
-                    )}
-                  </div>
+                    </button>
+                  ) : (
+                    <div className="w-9 h-9 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
+                      {activeChat.type === 'group' ? (
+                        <Users className="w-4 h-4" />
+                      ) : (
+                        activeMeta.initials
+                      )}
+                    </div>
+                  )}
 
                   <div className="min-w-0">
                     <h2 className="font-display text-[15px] font-bold text-[#0A0A0C] truncate leading-tight">
                       {activeMeta.title}
                     </h2>
-                    <p className="text-[11px] text-zinc-500 font-mono-nums truncate">
-                      {activeMeta.subtitle}
-                    </p>
+                    {typingStatusText ? (
+                      <p className="text-[11px] font-semibold text-emerald-600 truncate animate-pulse">
+                        {typingStatusText}
+                      </p>
+                    ) : (
+                      <p className="text-[11px] text-zinc-500 font-mono-nums truncate">
+                        {activeMeta.subtitle}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -1825,6 +2039,10 @@ export function CommunityView({
                   ) : (
                     messages.map((msg, idx) => {
                       const isMine = msg.senderId === currentUserId;
+                      const isViewed =
+                        isMine &&
+                        !pendingMessageIds.has(msg.id) &&
+                        maxOtherReadAtMs >= msg.createdAtMs;
                       const prevMsg = idx > 0 ? messages[idx - 1] : null;
                       const showDatePill =
                         !prevMsg ||
@@ -1844,6 +2062,7 @@ export function CommunityView({
                             message={msg}
                             isMine={isMine}
                             isGroup={activeChat.type === 'group'}
+                            isViewed={isViewed}
                             onSwipeReply={(targetMsg) => {
                               setEditingMessage(null);
                               setReplyingTo(targetMsg);
@@ -1855,6 +2074,23 @@ export function CommunityView({
                         </React.Fragment>
                       );
                     })
+                  )}
+
+                  {activeTypers.length > 0 && (
+                    <div className="flex items-end gap-1.5 justify-start pt-0.5">
+                      <div className="rounded-2xl rounded-bl-sm bg-white px-3.5 py-2 shadow-sm inline-flex items-center gap-2">
+                        {activeChat.type === 'group' && (
+                          <span className="text-[11px] font-bold text-emerald-700">
+                            {activeTypers[0].displayName}
+                          </span>
+                        )}
+                        <span className="inline-flex items-center gap-1" aria-label={typingStatusText || 'Typing'}>
+                          <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 animate-bounce [animation-delay:0ms]" />
+                          <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 animate-bounce [animation-delay:150ms]" />
+                          <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 animate-bounce [animation-delay:300ms]" />
+                        </span>
+                      </div>
+                    </div>
                   )}
                   <div ref={chatEndRef} />
                 </div>
@@ -2053,7 +2289,8 @@ export function CommunityView({
                           ref={textInputRef}
                           type="text"
                           value={msgText}
-                          onChange={(e) => setMsgText(e.target.value)}
+                          onChange={(e) => handleMessageInputChange(e.target.value)}
+                          onBlur={() => clearTypingPresence(activeChat.id)}
                           maxLength={VALIDATION_LIMITS.CHAT_MSG_MAX}
                           placeholder={editingMessage ? 'Edit message...' : 'Message...'}
                           className="flex-1 min-w-0 bg-transparent px-2.5 py-2 text-[15px] text-white placeholder:text-zinc-400 focus:outline-none"
@@ -2680,18 +2917,25 @@ export function CommunityView({
                             className="py-2.5 flex items-center justify-between gap-2.5"
                           >
                             <div className="flex items-center gap-3 min-w-0">
-                              <div className="w-10 h-10 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
-                                {m.avatarUrl ? (
+                              {m.avatarUrl ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedImageUrl(m.avatarUrl!)}
+                                  aria-label={`View ${m.displayName} profile picture`}
+                                  className="w-10 h-10 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden cursor-zoom-in"
+                                >
                                   <img
                                     src={m.avatarUrl}
                                     alt={m.displayName}
                                     referrerPolicy="no-referrer"
                                     className="w-full h-full object-cover"
                                   />
-                                ) : (
-                                  m.displayName.slice(0, 2).toUpperCase()
-                                )}
-                              </div>
+                                </button>
+                              ) : (
+                                <div className="w-10 h-10 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
+                                  {m.displayName.slice(0, 2).toUpperCase()}
+                                </div>
+                              )}
                               <div className="min-w-0">
                                 <p className="text-sm font-bold text-[#0A0A0C] truncate">
                                   {m.displayName}
@@ -2784,7 +3028,7 @@ export function CommunityView({
         })()}
       </AnimatePresence>
 
-      {/* Lightbox for Chat Photos */}
+      {/* Lightbox for Chat Photos & Profile Pictures */}
       <AnimatePresence>
         {expandedImageUrl && (
           <motion.div
@@ -2792,13 +3036,22 @@ export function CommunityView({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             onClick={() => setExpandedImageUrl(null)}
-            className="fixed inset-0 z-[60] bg-black/90 flex items-center justify-center p-4"
+            className="fixed inset-0 z-[70] bg-black/95 flex items-center justify-center p-4"
           >
+            <button
+              type="button"
+              onClick={() => setExpandedImageUrl(null)}
+              aria-label="Close image preview"
+              className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
+            >
+              <X className="w-5 h-5" />
+            </button>
             <img
               src={expandedImageUrl}
               alt="Full view"
               referrerPolicy="no-referrer"
-              className="max-w-full max-h-full object-contain rounded-xl"
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[85dvh] object-contain rounded-2xl shadow-2xl"
             />
           </motion.div>
         )}

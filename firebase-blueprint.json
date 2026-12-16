@@ -198,10 +198,13 @@
         "title": { "type": "string", "minLength": 1, "maxLength": 120 },
         "gameTitle": { "type": "string", "minLength": 1, "maxLength": 60 },
         "videoMode": { "type": "string", "enum": ["tactical", "tournament", "circuit", "zego"] },
-        "streamSource": { "type": "string", "enum": ["camera", "screen"] },
+        "streamSource": { "type": "string", "enum": ["camera", "screen", "split"] },
         "startMuted": { "type": "boolean" },
         "allowComments": { "type": "boolean" },
         "audience": { "type": "string", "enum": ["everyone", "gamers", "private"] },
+        "isTournament": { "type": "boolean" },
+        "tournamentId": { "type": "string", "maxLength": 128 },
+        "tournamentTitle": { "type": "string", "maxLength": 120 },
         "posterUrl": { "type": "string", "maxLength": 1000 },
         "zegoRoomId": { "type": "string", "maxLength": 128 },
         "visibility": { "type": "string", "enum": ["public", "private"] },
@@ -288,6 +291,19 @@
       },
       "required": ["chatId", "senderId", "senderName", "type", "text", "createdAt"]
     },
+    "ChatTyping": {
+      "title": "ChatTyping",
+      "description": "Ephemeral typing presence for a participant inside a chat thread.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "chatId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "isTyping": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "chatId", "displayName", "isTyping", "updatedAt"]
+    },
     "Tournament": {
       "title": "Tournament",
       "description": "Competitive gaming tournament with registration, bracket rounds, and champion tracking.",
@@ -303,6 +319,7 @@
         "organizerName": { "type": "string", "minLength": 1, "maxLength": 60 },
         "organizerHandle": { "type": "string", "minLength": 2, "maxLength": 40 },
         "organizerAvatar": { "type": "string", "maxLength": 200000 },
+        "bannerUrl": { "type": "string", "maxLength": 200000 },
         "prizeText": { "type": "string", "maxLength": 100 },
         "rulesText": { "type": "string", "maxLength": 500 },
         "scheduledAtText": { "type": "string", "minLength": 1, "maxLength": 80 },
@@ -382,6 +399,7 @@
     "/chats/{chatId}": { "schema": { "$ref": "#/entities/ChatThread" }, "description": "WhatsApp-style direct & group chats." },
     "/chats/{chatId}/members/{userId}": { "schema": { "$ref": "#/entities/ChatMember" }, "description": "Chat participants." },
     "/chats/{chatId}/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessage" }, "description": "Chat messages." },
+    "/chats/{chatId}/typing/{userId}": { "schema": { "$ref": "#/entities/ChatTyping" }, "description": "Real-time typing presence inside chats." },
     "/tournaments/{tournamentId}": { "schema": { "$ref": "#/entities/Tournament" }, "description": "Arena competitive tournaments." },
     "/tournaments/{tournamentId}/participants/{userId}": { "schema": { "$ref": "#/entities/TournamentParticipant" }, "description": "Tournament registered players." },
     "/tournaments/{tournamentId}/matches/{matchId}": { "schema": { "$ref": "#/entities/TournamentMatch" }, "description": "Tournament bracket matches." }

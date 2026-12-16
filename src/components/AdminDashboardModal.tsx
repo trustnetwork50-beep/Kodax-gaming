@@ -117,27 +117,29 @@ export function AdminDashboardModal({
     const unsubPosts = onSnapshot(
       query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(80)),
       (snap) => {
-        const list: FeedPost[] = snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            authorId: String(data.authorId || ''),
-            authorName: String(data.authorName || 'Player'),
-            authorHandle: String(data.authorHandle || 'player'),
-            authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
-            type: (data.type as FeedPost['type']) || 'thought',
-            content: String(data.content || ''),
-            mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
-            gameTag: String(data.gameTag || 'Gaming'),
-            visibility: 'public',
-            likeCount: Number(data.likeCount || 0),
-            commentCount: Number(data.commentCount || 0),
-            createdAtMs:
-              data.createdAt && typeof data.createdAt.toMillis === 'function'
-                ? data.createdAt.toMillis()
-                : Date.now(),
-          };
-        });
+        const list: FeedPost[] = snap.docs
+          .filter((d) => !d.id.startsWith('starter-post-'))
+          .map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              authorId: String(data.authorId || ''),
+              authorName: String(data.authorName || 'Player'),
+              authorHandle: String(data.authorHandle || 'player'),
+              authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
+              type: (data.type as FeedPost['type']) || 'thought',
+              content: String(data.content || ''),
+              mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
+              gameTag: String(data.gameTag || 'Gaming'),
+              visibility: 'public',
+              likeCount: Number(data.likeCount || 0),
+              commentCount: Number(data.commentCount || 0),
+              createdAtMs:
+                data.createdAt && typeof data.createdAt.toMillis === 'function'
+                  ? data.createdAt.toMillis()
+                  : Date.now(),
+            };
+          });
         setPosts(list);
       },
       (err) => setErrorMsg(err.message)

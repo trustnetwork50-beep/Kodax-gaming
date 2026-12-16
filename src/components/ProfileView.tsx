@@ -35,7 +35,6 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { db, handleFirestoreError, OperationType, signOutUser } from '../firebase';
-import { STARTER_POSTS } from '../data/starterData';
 import {
   DmPrivacy,
   FeedPost,
@@ -86,6 +85,10 @@ export function ProfileView({
   const [selectedPost, setSelectedPost] = useState<FeedPost | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [uploadingCover, setUploadingCover] = useState(false);
+  const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
+  const [coverLoadError, setCoverLoadError] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ url: string; label: string } | null>(null);
 
   // Editable profile fields
   const [displayName, setDisplayName] = useState('');
@@ -108,6 +111,7 @@ export function ProfileView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!profile) return;
@@ -119,7 +123,16 @@ export function ProfileView({
     setPlayStyle(profile.playStyle || '');
     setRegion(profile.region || '');
     setDmPrivacy(profile.dmPrivacy === 'mutuals' ? 'mutuals' : 'everyone');
+    setCoverLoadError(false);
   }, [profile]);
+
+  useEffect(() => {
+    return () => {
+      if (coverPreviewUrl && coverPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(coverPreviewUrl);
+      }
+    };
+  }, [coverPreviewUrl]);
 
   useEffect(() => {
     if (!currentUserId) return;
@@ -170,16 +183,9 @@ export function ProfileView({
     let allPublicPosts: FeedPost[] = [];
 
     const syncDerived = () => {
-      const mergedForSaved = [...allPublicPosts];
-      STARTER_POSTS.forEach((sp) => {
-        if (!mergedForSaved.some((p) => p.id === sp.id)) {
-          mergedForSaved.push(sp);
-        }
-      });
-
       setUserPosts(allPublicPosts.filter((p) => p.authorId === currentUserId));
       setLikedPosts(allPublicPosts.filter((p) => likedIdSet.has(p.id)));
-      setSavedPosts(mergedForSaved.filter((p) => savedIdSet.has(p.id)));
+      setSavedPosts(allPublicPosts.filter((p) => savedIdSet.has(p.id)));
     };
 
     const unsubLiked = onSnapshot(
@@ -214,8 +220,10 @@ export function ProfileView({
     const unsubPosts = onSnapshot(
       q,
       (snapshot) => {
-        allPublicPosts = snapshot.docs.map((d) => {
-          const data = d.data();
+        allPublicPosts = snapshot.docs
+          .filter((d) => !d.id.startsWith('starter-post-'))
+          .map((d) => {
+            const data = d.data();
           return {
             id: d.id,
             authorId: String(data.authorId || ''),
@@ -237,8 +245,8 @@ export function ProfileView({
               data.createdAt && typeof data.createdAt.toMillis === 'function'
                 ? data.createdAt.toMillis()
                 : Date.now(),
-          };
-        });
+            };
+          });
         syncDerived();
       },
       (error) => {
@@ -327,34 +335,46 @@ export function ProfileView({
     };
   }, [currentUserId]);
 
-  const handleUploadImage = async (file: File) => {
+  const handleUploadImage = async (file: File, target: 'avatar' | 'cover') => {
     if (!currentUserId || !profile) return;
     setErrorMsg(null);
-    setUploadingAvatar(true);
+    if (target === 'avatar') {
+      setUploadingAvatar(true);
+    } else {
+      setUploadingCover(true);
+      setCoverLoadError(false);
+      setCoverPreviewUrl(URL.createObjectURL(file));
+    }
 
     try {
       const uploaded = await uploadToCloudinary(file, {
         folder: 'kodax/profiles',
         resourceType: 'image',
       });
+      const field = target === 'avatar' ? 'avatarUrl' : 'coverUrl';
       await updateDoc(doc(db, 'users', currentUserId), {
-        avatarUrl: uploaded.secureUrl,
+        [field]: uploaded.secureUrl,
         updatedAt: serverTimestamp(),
       });
-      const dirPayload: Record<string, unknown> = {
-        uid: currentUserId,
-        displayName: profile.displayName.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX),
-        handle: profile.handle.slice(0, VALIDATION_LIMITS.HANDLE_MAX),
-        avatarUrl: uploaded.secureUrl,
-        searchable: true,
-        updatedAt: serverTimestamp(),
-      };
-      if (profile.favoriteGame) dirPayload.favoriteGame = profile.favoriteGame;
-      await setDoc(doc(db, 'gamerDirectory', currentUserId), dirPayload, { merge: true });
+
+      if (target === 'avatar') {
+        const dirPayload: Record<string, unknown> = {
+          uid: currentUserId,
+          displayName: profile.displayName.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX),
+          handle: profile.handle.slice(0, VALIDATION_LIMITS.HANDLE_MAX),
+          avatarUrl: uploaded.secureUrl,
+          searchable: true,
+          updatedAt: serverTimestamp(),
+        };
+        if (profile.favoriteGame) dirPayload.favoriteGame = profile.favoriteGame;
+        await setDoc(doc(db, 'gamerDirectory', currentUserId), dirPayload, { merge: true });
+      } else {
+        setCoverLoadError(false);
+      }
 
       onProfileUpdated({
         ...profile,
-        avatarUrl: uploaded.secureUrl,
+        [field]: uploaded.secureUrl,
       });
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('{')) {
@@ -363,6 +383,30 @@ export function ProfileView({
       setErrorMsg(err instanceof Error ? err.message : 'Failed to update image. Please try again.');
     } finally {
       setUploadingAvatar(false);
+      setUploadingCover(false);
+      if (target === 'cover') {
+        setCoverPreviewUrl(null);
+      }
+    }
+  };
+
+  const handleRemoveCover = async () => {
+    if (!currentUserId || !profile || !profile.coverUrl) return;
+    setErrorMsg(null);
+    setUploadingCover(true);
+    try {
+      await updateDoc(doc(db, 'users', currentUserId), {
+        coverUrl: '',
+        updatedAt: serverTimestamp(),
+      });
+      onProfileUpdated({
+        ...profile,
+        coverUrl: undefined,
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${currentUserId}`);
+    } finally {
+      setUploadingCover(false);
     }
   };
 
@@ -553,27 +597,115 @@ export function ProfileView({
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = '';
-          if (f) void handleUploadImage(f);
+          if (f) void handleUploadImage(f, 'avatar');
+        }}
+      />
+      <input
+        ref={coverInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f) void handleUploadImage(f, 'cover');
         }}
       />
 
-      {/* TikTok-Inspired Centered Profile Header (No Cover Image) */}
-      <div className="bg-white/85 backdrop-blur-xl sm:glass-surface sm:rounded-3xl overflow-hidden pt-7 pb-6">
+      {/* TikTok-Inspired Centered Profile Header (Custom Cover Optional, No Default Cover) */}
+      <div className="bg-white/85 backdrop-blur-xl sm:glass-surface sm:rounded-3xl overflow-hidden pb-6">
+        {(() => {
+          const activeCoverSrc =
+            coverPreviewUrl || (!coverLoadError ? profile.coverUrl : undefined);
+          return (
+            <div className="relative h-32 sm:h-40 w-full overflow-hidden bg-zinc-100 border-b border-black/5">
+              {activeCoverSrc && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLightboxImage({
+                      url: activeCoverSrc,
+                      label: `${profile.displayName} cover`,
+                    })
+                  }
+                  aria-label="View cover photo fullscreen"
+                  className="w-full h-full block cursor-zoom-in"
+                >
+                  <img
+                    src={activeCoverSrc}
+                    alt={`${profile.displayName} cover`}
+                    referrerPolicy="no-referrer"
+                    onError={() => setCoverLoadError(true)}
+                    className="w-full h-full object-cover"
+                  />
+                </button>
+              )}
+
+              <div className="absolute top-3 right-3 flex items-center gap-1.5 z-10">
+                {profile.coverUrl && !uploadingCover && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleRemoveCover();
+                    }}
+                    aria-label="Remove cover image"
+                    title="Remove cover"
+                    className="w-9 h-9 rounded-full bg-white/90 hover:bg-white text-[#0A0A0C] border border-black/10 shadow-sm backdrop-blur-md flex items-center justify-center transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={uploadingCover}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    coverInputRef.current?.click();
+                  }}
+                  className="min-h-[36px] px-3 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 backdrop-blur-md transition-colors disabled:opacity-60 bg-white/90 hover:bg-white text-[#0A0A0C] border border-black/10 shadow-sm"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>
+                    {uploadingCover
+                      ? 'Uploading...'
+                      : activeCoverSrc
+                        ? 'Change cover'
+                        : 'Add cover'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Centered Avatar + Handle + Stats + Actions + Bio */}
-        <div className="relative flex flex-col items-center text-center px-5 space-y-3">
+        <div className="relative flex flex-col items-center text-center px-5 -mt-12 space-y-3">
           <div className="relative">
-            <div className="w-24 h-24 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-2xl font-display font-bold shadow-md">
-              {profile.avatarUrl ? (
+            {profile.avatarUrl ? (
+              <button
+                type="button"
+                onClick={() =>
+                  setLightboxImage({
+                    url: profile.avatarUrl!,
+                    label: profile.displayName,
+                  })
+                }
+                aria-label="View profile picture fullscreen"
+                className="w-24 h-24 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-2xl font-display font-bold shadow-md cursor-zoom-in"
+              >
                 <img
                   src={profile.avatarUrl}
                   alt={profile.displayName}
                   referrerPolicy="no-referrer"
                   className="w-full h-full object-cover"
                 />
-              ) : (
-                profile.displayName.slice(0, 2).toUpperCase()
-              )}
-            </div>
+              </button>
+            ) : (
+              <div className="w-24 h-24 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-2xl font-display font-bold shadow-md">
+                {profile.displayName.slice(0, 2).toUpperCase()}
+              </div>
+            )}
             <button
               type="button"
               disabled={uploadingAvatar}
@@ -1292,18 +1424,30 @@ export function ProfileView({
                         className="py-3 flex items-center justify-between gap-2.5"
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-11 h-11 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
-                            {person.avatarUrl ? (
+                          {person.avatarUrl ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLightboxImage({
+                                  url: person.avatarUrl!,
+                                  label: person.displayName,
+                                })
+                              }
+                              aria-label={`View ${person.displayName} profile picture`}
+                              className="w-11 h-11 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden cursor-zoom-in"
+                            >
                               <img
                                 src={person.avatarUrl}
                                 alt={person.displayName}
                                 referrerPolicy="no-referrer"
                                 className="w-full h-full object-cover"
                               />
-                            ) : (
-                              person.displayName.slice(0, 2).toUpperCase()
-                            )}
-                          </div>
+                            </button>
+                          ) : (
+                            <div className="w-11 h-11 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xs font-bold shrink-0 overflow-hidden">
+                              {person.displayName.slice(0, 2).toUpperCase()}
+                            </div>
+                          )}
                           <div className="min-w-0">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <p className="font-display text-sm font-bold text-[#0A0A0C] truncate">
@@ -1359,6 +1503,36 @@ export function ProfileView({
                 )}
               </div>
             </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Fullscreen Avatar / Cover Preview Lightbox */}
+      <AnimatePresence>
+        {lightboxImage && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setLightboxImage(null)}
+            className="fixed inset-0 z-[70] bg-black/95 flex flex-col items-center justify-center p-4"
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              aria-label="Close image preview"
+              className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <img
+              src={lightboxImage.url}
+              alt={lightboxImage.label}
+              referrerPolicy="no-referrer"
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[82dvh] object-contain rounded-2xl shadow-2xl"
+            />
+            <p className="mt-3 text-sm font-semibold text-white/85">{lightboxImage.label}</p>
           </motion.div>
         )}
       </AnimatePresence>

@@ -55,7 +55,12 @@ interface ArenaViewProps {
   isAdmin: boolean;
   onRequireAuth: () => void;
   onStartDirectChat: (gamer: GamerDirectoryEntry) => void;
-  onGoLiveForMatch: (title: string, gameTitle: string) => void;
+  onGoLiveForMatch: (payload: {
+    title: string;
+    gameTitle: string;
+    tournamentId: string;
+    tournamentTitle: string;
+  }) => void;
   requestedTournamentId?: string | null;
   onClearRequestedTournamentId?: () => void;
 }
@@ -118,6 +123,8 @@ export function ArenaView({
     'Single elimination. Start live when ready, upload match screenshot after finishing for Admin approval.'
   );
   const [joinOnCreate, setJoinOnCreate] = useState(true);
+  const [bannerFile, setBannerFile] = useState<File | null>(null);
+  const [bannerPreviewUrl, setBannerPreviewUrl] = useState<string | null>(null);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
@@ -176,6 +183,7 @@ export function ArenaView({
               organizerName: String(data.organizerName || 'Organizer'),
               organizerHandle: String(data.organizerHandle || 'host'),
               organizerAvatar: data.organizerAvatar ? String(data.organizerAvatar) : undefined,
+              bannerUrl: data.bannerUrl ? String(data.bannerUrl) : undefined,
               prizeText: data.prizeText ? String(data.prizeText) : undefined,
               rulesText: data.rulesText ? String(data.rulesText) : undefined,
               scheduledAtText: String(data.scheduledAtText || 'TBD'),
@@ -351,8 +359,29 @@ export function ArenaView({
       onRequireAuth();
       return;
     }
+    if (bannerPreviewUrl && bannerPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(bannerPreviewUrl);
+    }
+    setBannerFile(null);
+    setBannerPreviewUrl(null);
     setCreateError(null);
     setCreateOpen(true);
+  };
+
+  const handleSelectBannerFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setCreateError('Please choose a valid image file for the tournament banner.');
+      return;
+    }
+    if (bannerPreviewUrl && bannerPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(bannerPreviewUrl);
+    }
+    setBannerFile(file);
+    setBannerPreviewUrl(URL.createObjectURL(file));
+    setCreateError(null);
   };
 
   const handleCreateTournament = async (e: React.FormEvent) => {
@@ -380,6 +409,23 @@ export function ArenaView({
     setCreateBusy(true);
     setCreateError(null);
 
+    let uploadedBannerUrl = '';
+    if (bannerFile) {
+      try {
+        const uploaded = await uploadToCloudinary(bannerFile, {
+          folder: 'kodax/posts',
+          resourceType: 'image',
+        });
+        uploadedBannerUrl = uploaded.secureUrl;
+      } catch (err) {
+        setCreateError(
+          err instanceof Error ? err.message : 'Unable to upload tournament image. Please try again.'
+        );
+        setCreateBusy(false);
+        return;
+      }
+    }
+
     const newRef = doc(collection(db, 'tournaments'));
     const payload: Record<string, unknown> = {
       title: cleanTitle,
@@ -399,6 +445,9 @@ export function ArenaView({
     };
     if (profile.avatarUrl && profile.avatarUrl.length <= VALIDATION_LIMITS.MEDIA_URL_MAX) {
       payload.organizerAvatar = profile.avatarUrl;
+    }
+    if (uploadedBannerUrl && uploadedBannerUrl.length <= VALIDATION_LIMITS.MEDIA_URL_MAX) {
+      payload.bannerUrl = uploadedBannerUrl;
     }
     if (cleanPrize) payload.prizeText = cleanPrize;
     if (cleanRules) payload.rulesText = cleanRules;
@@ -431,6 +480,11 @@ export function ArenaView({
         await joinBatch.commit();
       }
 
+      if (bannerPreviewUrl && bannerPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(bannerPreviewUrl);
+      }
+      setBannerFile(null);
+      setBannerPreviewUrl(null);
       setCreateOpen(false);
       setTitle('');
       setPrizeText('');
@@ -1008,73 +1062,86 @@ export function ArenaView({
                   setSelectedTournamentId(t.id);
                   setDetailTab(t.status === 'open' ? 'players' : 'bracket');
                 }}
-                className="glass-surface rounded-3xl p-5 flex flex-col justify-between gap-4 cursor-pointer hover:border-black/20 transition-colors"
+                className="glass-surface rounded-3xl overflow-hidden flex flex-col justify-between cursor-pointer hover:border-black/20 transition-colors"
               >
-                <div className="space-y-2.5">
-                  {/* Unboxed quiet metadata line */}
-                  <div className="flex items-center justify-between gap-2 text-xs font-semibold text-zinc-500">
-                    <span className="truncate">
-                      {t.gameTitle} · {t.maxParticipants === 2 ? '1v1 Match' : t.format.toUpperCase()} · {statusText}
-                    </span>
-                    <span className="font-mono-nums shrink-0 text-[#0A0A0C]">
-                      {t.participantCount}/{t.maxParticipants}
-                    </span>
+                {t.bannerUrl && (
+                  <div className="relative h-36 w-full bg-zinc-100 overflow-hidden">
+                    <img
+                      src={t.bannerUrl}
+                      alt={t.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
                   </div>
+                )}
 
-                  <h2 className="font-display text-xl font-bold text-[#0A0A0C] leading-snug">
-                    {t.title}
-                  </h2>
-
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-600">
-                    <span className="inline-flex items-center gap-1">
-                      <Calendar className="w-3.5 h-3.5 text-zinc-400" />
-                      <span>{t.scheduledAtText}</span>
-                    </span>
-                    {t.prizeText && (
-                      <span className="inline-flex items-center gap-1 font-semibold text-[#0A0A0C]">
-                        <Trophy className="w-3.5 h-3.5 text-amber-500" />
-                        <span>{t.prizeText}</span>
+                <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                  <div className="space-y-2.5">
+                    {/* Unboxed quiet metadata line */}
+                    <div className="flex items-center justify-between gap-2 text-xs font-semibold text-zinc-500">
+                      <span className="truncate">
+                        {t.gameTitle} · {t.maxParticipants === 2 ? '1v1 Match' : t.format.toUpperCase()} · {statusText}
                       </span>
+                      <span className="font-mono-nums shrink-0 text-[#0A0A0C]">
+                        {t.participantCount}/{t.maxParticipants}
+                      </span>
+                    </div>
+
+                    <h2 className="font-display text-xl font-bold text-[#0A0A0C] leading-snug">
+                      {t.title}
+                    </h2>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-600">
+                      <span className="inline-flex items-center gap-1">
+                        <Calendar className="w-3.5 h-3.5 text-zinc-400" />
+                        <span>{t.scheduledAtText}</span>
+                      </span>
+                      {t.prizeText && (
+                        <span className="inline-flex items-center gap-1 font-semibold text-[#0A0A0C]">
+                          <Trophy className="w-3.5 h-3.5 text-amber-500" />
+                          <span>{t.prizeText}</span>
+                        </span>
+                      )}
+                    </div>
+
+                    {t.status === 'completed' && t.championName && (
+                      <div className="rounded-2xl bg-zinc-950 text-white px-3.5 py-2.5 flex items-center gap-2 text-xs font-bold">
+                        <Crown className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span className="truncate">Champion: {t.championName}</span>
+                      </div>
                     )}
                   </div>
 
-                  {t.status === 'completed' && t.championName && (
-                    <div className="rounded-2xl bg-zinc-950 text-white px-3.5 py-2.5 flex items-center gap-2 text-xs font-bold">
-                      <Crown className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span className="truncate">Champion: {t.championName}</span>
-                    </div>
-                  )}
-                </div>
+                  <div className="pt-3 border-t border-black/8 flex items-center justify-between gap-3">
+                    <span className="text-xs text-zinc-500 truncate">
+                      Host: @{t.organizerHandle}
+                    </span>
 
-                <div className="pt-3 border-t border-black/8 flex items-center justify-between gap-3">
-                  <span className="text-xs text-zinc-500 truncate">
-                    Host: @{t.organizerHandle}
-                  </span>
-
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setActionError(null);
-                      setSelectedTournamentId(t.id);
-                      setDetailTab(t.status === 'open' ? 'players' : 'bracket');
-                    }}
-                    className={`min-h-[38px] px-4 rounded-full text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
-                      isJoined
-                        ? 'bg-zinc-200 text-[#0A0A0C]'
-                        : t.status === 'open' && !isFull
-                          ? 'bg-[#0A0A0C] text-white hover:bg-zinc-800'
-                          : 'bg-zinc-100 text-[#0A0A0C] hover:bg-zinc-200'
-                    }`}
-                  >
-                    {isJoined
-                      ? 'Joined'
-                      : t.status === 'open'
-                        ? isFull
-                          ? 'Full'
-                          : 'Join'
-                        : 'View Bracket'}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setActionError(null);
+                        setSelectedTournamentId(t.id);
+                        setDetailTab(t.status === 'open' ? 'players' : 'bracket');
+                      }}
+                      className={`min-h-[38px] px-4 rounded-full text-xs font-bold whitespace-nowrap shrink-0 transition-colors ${
+                        isJoined
+                          ? 'bg-zinc-200 text-[#0A0A0C]'
+                          : t.status === 'open' && !isFull
+                            ? 'bg-[#0A0A0C] text-white hover:bg-zinc-800'
+                            : 'bg-zinc-100 text-[#0A0A0C] hover:bg-zinc-200'
+                      }`}
+                    >
+                      {isJoined
+                        ? 'Joined'
+                        : t.status === 'open'
+                          ? isFull
+                            ? 'Full'
+                            : 'Join'
+                          : 'View Bracket'}
+                    </button>
+                  </div>
                 </div>
               </div>
             );
@@ -1136,6 +1203,21 @@ export function ArenaView({
             {/* Scrollable Body */}
             <div className="flex-1 overflow-y-auto px-4 py-4">
               <div className="max-w-3xl mx-auto space-y-5 pb-12">
+                {selectedTournament.bannerUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setLightboxImageUrl(selectedTournament.bannerUrl!)}
+                    className="block w-full h-44 sm:h-56 rounded-3xl overflow-hidden bg-zinc-100 border border-black/10"
+                  >
+                    <img
+                      src={selectedTournament.bannerUrl}
+                      alt={selectedTournament.title}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                )}
+
                 {/* Champion Spotlight */}
                 {selectedTournament.status === 'completed' &&
                   selectedTournament.championName && (
@@ -1414,21 +1496,23 @@ export function ArenaView({
                                           </p>
                                         </div>
                                       </div>
-                                      {(isInvolved || isHost) && (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            onGoLiveForMatch(
-                                              `${selectedTournament.title}: ${m.playerAName} vs ${m.playerBName}`,
-                                              selectedTournament.gameTitle
-                                            )
-                                          }
-                                          className="w-full min-h-[38px] rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
-                                        >
-                                          <Radio className="w-3.5 h-3.5" />
-                                          <span>Start Match Live</span>
-                                        </button>
-                                      )}
+                                        {(isInvolved || isHost) && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              onGoLiveForMatch({
+                                                title: `${selectedTournament.title}: ${m.playerAName} vs ${m.playerBName}`,
+                                                gameTitle: selectedTournament.gameTitle,
+                                                tournamentId: selectedTournament.id,
+                                                tournamentTitle: selectedTournament.title,
+                                              })
+                                            }
+                                            className="w-full min-h-[38px] rounded-full bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                                          >
+                                            <Radio className="w-3.5 h-3.5" />
+                                            <span>Start Match Live</span>
+                                          </button>
+                                        )}
                                     </div>
                                   )}
 
@@ -1878,6 +1962,60 @@ export function ArenaView({
               </div>
 
               <form onSubmit={(e) => void handleCreateTournament(e)} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-bold text-zinc-600 mb-1">
+                    Tournament Poster / Image (optional)
+                  </label>
+                  <div className="space-y-2">
+                    <label className="block cursor-pointer rounded-2xl border-2 border-dashed border-black/15 hover:border-black/35 bg-zinc-50 p-3 text-center transition-colors">
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={handleSelectBannerFile}
+                        className="hidden"
+                      />
+                      {bannerPreviewUrl ? (
+                        <div className="space-y-2">
+                          <img
+                            src={bannerPreviewUrl}
+                            alt="Tournament poster preview"
+                            className="w-full h-36 object-cover rounded-xl"
+                          />
+                          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0A0A0C]">
+                            <ImageIcon className="w-3.5 h-3.5" />
+                            <span>Tap to change image</span>
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="py-4 flex flex-col items-center gap-1.5">
+                          <Upload className="w-5 h-5 text-zinc-500" />
+                          <span className="text-xs font-bold text-[#0A0A0C]">
+                            Upload Tournament Image
+                          </span>
+                          <span className="text-[11px] text-zinc-500">
+                            Show a custom poster on your Arena card
+                          </span>
+                        </div>
+                      )}
+                    </label>
+                    {bannerPreviewUrl && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (bannerPreviewUrl.startsWith('blob:')) {
+                            URL.revokeObjectURL(bannerPreviewUrl);
+                          }
+                          setBannerFile(null);
+                          setBannerPreviewUrl(null);
+                        }}
+                        className="text-xs font-semibold text-red-600 hover:underline"
+                      >
+                        Remove image
+                      </button>
+                    )}
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-xs font-bold text-zinc-600 mb-1">
                     Tournament Name

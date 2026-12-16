@@ -119,53 +119,76 @@ export function getVideoPosterUrl(url?: string): string | null {
  * Fast on-device image optimization for files > 300 KB so mobile uploads finish
  * rapidly without visible quality loss.
  */
-async function maybeOptimizeImage(file: File, maxDimension = 1280): Promise<Blob> {
+async function maybeOptimizeImage(
+  file: File,
+  maxDimension = 1280
+): Promise<{ blob: Blob; filename: string }> {
+  const defaultResult = { blob: file, filename: file.name || 'image.jpg' };
   if (
     !file.type.startsWith('image/') ||
     file.type === 'image/gif' ||
     file.type === 'image/svg+xml' ||
     file.size <= 300 * 1024
   ) {
-    return file;
+    return defaultResult;
   }
 
   return new Promise((resolve) => {
     const objectUrl = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
+    img.onload = async () => {
       try {
-        const scale = Math.min(1, maxDimension / Math.max(img.width, img.height));
-        const width = Math.max(1, Math.round(img.width * scale));
-        const height = Math.max(1, Math.round(img.height * scale));
+        if (typeof img.decode === 'function') {
+          await img.decode().catch(() => {});
+        }
+        const natW = img.naturalWidth || img.width;
+        const natH = img.naturalHeight || img.height;
+        if (!natW || !natH) {
+          resolve(defaultResult);
+          return;
+        }
+        const scale = Math.min(1, maxDimension / Math.max(natW, natH));
+        const width = Math.max(1, Math.round(natW * scale));
+        const height = Math.max(1, Math.round(natH * scale));
         const canvas = document.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          resolve(file);
+          resolve(defaultResult);
           return;
         }
+
+        const isPng = file.type === 'image/png';
+        const targetMime = isPng ? 'image/png' : 'image/jpeg';
+        if (!isPng) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
+        }
         ctx.drawImage(img, 0, 0, width, height);
+
         canvas.toBlob(
           (blob) => {
-            if (blob && blob.size < file.size) {
-              resolve(blob);
+            if (blob && blob.size > 1024 && blob.size < file.size) {
+              const baseName = (file.name || 'photo').replace(/\.[^.]+$/, '') || 'photo';
+              const ext = isPng ? 'png' : 'jpg';
+              resolve({ blob, filename: `${baseName}.${ext}` });
             } else {
-              resolve(file);
+              resolve(defaultResult);
             }
           },
-          'image/webp',
-          0.8
+          targetMime,
+          isPng ? undefined : 0.88
         );
       } catch {
-        resolve(file);
+        resolve(defaultResult);
       } finally {
         URL.revokeObjectURL(objectUrl);
       }
     };
     img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
-      resolve(file);
+      resolve(defaultResult);
     };
     img.src = objectUrl;
   });
@@ -205,9 +228,9 @@ export async function uploadToCloudinary(
         : 'auto');
 
   const idToken = await user.getIdToken();
-  const maxDim = options.folder === 'kodax/profiles' ? 960 : 1280;
+  const maxDim = options.folder === 'kodax/profiles' ? 1280 : 1440;
 
-  const [signRes, payloadBlob] = await Promise.all([
+  const [signRes, payload] = await Promise.all([
     fetch(apiUrl('/api/cloudinary/sign'), {
       method: 'POST',
       headers: {
@@ -219,7 +242,9 @@ export async function uploadToCloudinary(
         resourceType,
       }),
     }),
-    resourceType === 'image' ? maybeOptimizeImage(file, maxDim) : Promise.resolve(file),
+    resourceType === 'image'
+      ? maybeOptimizeImage(file, maxDim)
+      : Promise.resolve({ blob: file, filename: file.name || 'media' }),
   ]);
 
   const signData = (await signRes.json()) as {
@@ -243,7 +268,7 @@ export async function uploadToCloudinary(
   }
 
   const formData = new FormData();
-  formData.append('file', payloadBlob, file.name);
+  formData.append('file', payload.blob, payload.filename);
   formData.append('folder', signData.folder || options.folder);
 
   if (signData.mode === 'signed' && signData.apiKey && signData.signature && signData.timestamp) {

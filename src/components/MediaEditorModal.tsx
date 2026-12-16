@@ -167,6 +167,8 @@ export function MediaEditorModal({
       const oCtx = outCanvas.getContext('2d');
       if (!oCtx) throw new Error('Canvas unavailable');
 
+      oCtx.fillStyle = '#FFFFFF';
+      oCtx.fillRect(0, 0, outW, outH);
       oCtx.drawImage(rotCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
 
       const blob = await new Promise<Blob | null>((resolve) =>

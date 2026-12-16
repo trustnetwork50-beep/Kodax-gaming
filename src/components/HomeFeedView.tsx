@@ -47,7 +47,6 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
-import { STARTER_POSTS } from '../data/starterData';
 import {
   DmPrivacy,
   FeedPost,
@@ -107,7 +106,7 @@ export function HomeFeedView({
   onStartDirectChat,
   onOpenGlobalSearch,
 }: HomeFeedViewProps) {
-  const [posts, setPosts] = useState<FeedPost[]>(STARTER_POSTS);
+  const [posts, setPosts] = useState<FeedPost[]>([]);
   const [optimisticPosts, setOptimisticPosts] = useState<FeedPost[]>([]);
   const [hiddenPostIds, setHiddenPostIds] = useState<Set<string>>(() => {
     try {
@@ -141,6 +140,7 @@ export function HomeFeedView({
     displayName: string;
     handle: string;
     avatarUrl?: string;
+    coverUrl?: string;
     favoriteGame?: string;
     bio?: string;
     region?: string;
@@ -150,6 +150,10 @@ export function HomeFeedView({
     followerCount?: number;
     followingCount?: number;
     isStarter?: boolean;
+  } | null>(null);
+  const [creatorImageLightbox, setCreatorImageLightbox] = useState<{
+    url: string;
+    label: string;
   } | null>(null);
 
   // Post options three-dots menu & delete confirmation modal
@@ -218,34 +222,36 @@ export function HomeFeedView({
       postsQuery,
       (snapshot) => {
         if (snapshot.empty) {
-          setPosts(STARTER_POSTS);
+          setPosts([]);
           return;
         }
-        const loaded: FeedPost[] = snapshot.docs.map((d) => {
-          const data = d.data();
-          const createdMs =
-            data.createdAt && typeof data.createdAt.toMillis === 'function'
-              ? data.createdAt.toMillis()
-              : Date.now();
-          return {
-            id: d.id,
-            authorId: String(data.authorId || ''),
-            authorName: String(data.authorName || 'Player'),
-            authorHandle: String(data.authorHandle || 'kodax'),
-            authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
-            type: (data.type as PostType) || 'thought',
-            content: String(data.content || ''),
-            thoughtBg: data.thoughtBg ? String(data.thoughtBg) : undefined,
-            mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
-            mediaChunkCount: data.mediaChunkCount ? Number(data.mediaChunkCount) : undefined,
-            mediaMimeType: data.mediaMimeType ? String(data.mediaMimeType) : undefined,
-            gameTag: String(data.gameTag || 'Gaming'),
-            visibility: 'public',
-            likeCount: Number(data.likeCount || 0),
-            commentCount: Number(data.commentCount || 0),
-            createdAtMs: createdMs,
-          };
-        });
+        const loaded: FeedPost[] = snapshot.docs
+          .filter((d) => !d.id.startsWith('starter-post-'))
+          .map((d) => {
+            const data = d.data();
+            const createdMs =
+              data.createdAt && typeof data.createdAt.toMillis === 'function'
+                ? data.createdAt.toMillis()
+                : Date.now();
+            return {
+              id: d.id,
+              authorId: String(data.authorId || ''),
+              authorName: String(data.authorName || 'Player'),
+              authorHandle: String(data.authorHandle || 'kodax'),
+              authorAvatar: data.authorAvatar ? String(data.authorAvatar) : undefined,
+              type: (data.type as PostType) || 'thought',
+              content: String(data.content || ''),
+              thoughtBg: data.thoughtBg ? String(data.thoughtBg) : undefined,
+              mediaUrl: data.mediaUrl ? String(data.mediaUrl) : undefined,
+              mediaChunkCount: data.mediaChunkCount ? Number(data.mediaChunkCount) : undefined,
+              mediaMimeType: data.mediaMimeType ? String(data.mediaMimeType) : undefined,
+              gameTag: String(data.gameTag || 'Gaming'),
+              visibility: 'public',
+              likeCount: Number(data.likeCount || 0),
+              commentCount: Number(data.commentCount || 0),
+              createdAtMs: createdMs,
+            };
+          });
         setPosts(loaded);
       },
       (error) => {
@@ -1054,6 +1060,7 @@ export function HomeFeedView({
               displayName: String(d.displayName || curr.displayName),
               handle: String(d.handle || curr.handle),
               avatarUrl: d.avatarUrl ? String(d.avatarUrl) : curr.avatarUrl,
+              coverUrl: d.coverUrl ? String(d.coverUrl) : undefined,
               bio: d.bio ? String(d.bio) : undefined,
               favoriteGame: d.favoriteGame ? String(d.favoriteGame) : curr.favoriteGame,
               region: d.region ? String(d.region) : undefined,
@@ -2119,31 +2126,78 @@ export function HomeFeedView({
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="w-full sm:max-w-md max-h-[86dvh] flex flex-col bg-white rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl"
             >
-              <div className="flex items-center justify-end px-4 pt-3 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setCreatorTarget(null)}
-                  aria-label="Close creator profile"
-                  className="w-10 h-10 rounded-full bg-zinc-100 text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 transition-colors"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
+              {creatorTarget.coverUrl ? (
+                <div className="relative h-28 w-full bg-zinc-100 shrink-0 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCreatorImageLightbox({
+                        url: creatorTarget.coverUrl!,
+                        label: `${creatorTarget.displayName} cover`,
+                      })
+                    }
+                    aria-label="View creator cover fullscreen"
+                    className="w-full h-full block cursor-zoom-in"
+                  >
+                    <img
+                      src={creatorTarget.coverUrl}
+                      alt={`${creatorTarget.displayName} cover`}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCreatorTarget(null)}
+                    aria-label="Close creator profile"
+                    className="absolute top-3 right-3 w-10 h-10 rounded-full bg-black/50 text-white flex items-center justify-center hover:bg-black/75 transition-colors z-10"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-end px-4 pt-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setCreatorTarget(null)}
+                    aria-label="Close creator profile"
+                    className="w-10 h-10 rounded-full bg-zinc-100 text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 transition-colors"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+              )}
 
               <div className="flex-1 overflow-y-auto px-5 pb-6 no-scrollbar">
-                <div className="relative flex flex-col items-center text-center space-y-2.5 pt-1">
-                  <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white flex items-center justify-center text-xl font-display font-bold overflow-hidden shadow-md">
-                    {creatorTarget.avatarUrl ? (
+                <div
+                  className={`relative flex flex-col items-center text-center space-y-2.5 ${
+                    creatorTarget.coverUrl ? '-mt-10' : 'pt-1'
+                  }`}
+                >
+                  {creatorTarget.avatarUrl ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCreatorImageLightbox({
+                          url: creatorTarget.avatarUrl!,
+                          label: creatorTarget.displayName,
+                        })
+                      }
+                      aria-label="View creator profile picture fullscreen"
+                      className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white flex items-center justify-center text-xl font-display font-bold overflow-hidden shadow-md cursor-zoom-in"
+                    >
                       <img
                         src={creatorTarget.avatarUrl}
                         alt={creatorTarget.displayName}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
-                    ) : (
-                      creatorTarget.displayName.slice(0, 2).toUpperCase()
-                    )}
-                  </div>
+                    </button>
+                  ) : (
+                    <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white flex items-center justify-center text-xl font-display font-bold overflow-hidden shadow-md">
+                      {creatorTarget.displayName.slice(0, 2).toUpperCase()}
+                    </div>
+                  )}
 
                   <div>
                     <div className="flex items-center justify-center gap-1.5">
@@ -2637,18 +2691,30 @@ export function HomeFeedView({
               {selectedSearchUser ? (
                 <div className="flex-1 overflow-y-auto pt-4 space-y-5 no-scrollbar">
                   <div className="flex flex-col items-center text-center space-y-3">
-                    <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xl font-display font-bold overflow-hidden shadow-md">
-                      {selectedSearchUser.avatarUrl ? (
+                    {selectedSearchUser.avatarUrl ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCreatorImageLightbox({
+                            url: selectedSearchUser.avatarUrl!,
+                            label: selectedSearchUser.displayName,
+                          })
+                        }
+                        aria-label={`View ${selectedSearchUser.displayName} profile picture fullscreen`}
+                        className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xl font-display font-bold overflow-hidden shadow-md cursor-zoom-in"
+                      >
                         <img
                           src={selectedSearchUser.avatarUrl}
                           alt={selectedSearchUser.displayName}
                           referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />
-                      ) : (
-                        selectedSearchUser.displayName.slice(0, 2).toUpperCase()
-                      )}
-                    </div>
+                      </button>
+                    ) : (
+                      <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white flex items-center justify-center text-xl font-display font-bold overflow-hidden shadow-md">
+                        {selectedSearchUser.displayName.slice(0, 2).toUpperCase()}
+                      </div>
+                    )}
 
                     <div>
                       <div className="flex items-center justify-center gap-1.5">
@@ -2874,6 +2940,38 @@ export function HomeFeedView({
                 </>
               )}
             </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Fullscreen Avatar / Cover Preview Lightbox */}
+      <AnimatePresence>
+        {creatorImageLightbox && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setCreatorImageLightbox(null)}
+            className="fixed inset-0 z-[70] bg-black/95 flex flex-col items-center justify-center p-4"
+          >
+            <button
+              type="button"
+              onClick={() => setCreatorImageLightbox(null)}
+              aria-label="Close image preview"
+              className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <img
+              src={creatorImageLightbox.url}
+              alt={creatorImageLightbox.label}
+              referrerPolicy="no-referrer"
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[82dvh] object-contain rounded-2xl shadow-2xl"
+            />
+            <p className="mt-3 text-sm font-semibold text-white/85">
+              {creatorImageLightbox.label}
+            </p>
           </motion.div>
         )}
       </AnimatePresence>

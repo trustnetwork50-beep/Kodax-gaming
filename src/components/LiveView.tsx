@@ -20,6 +20,7 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronUp,
+  Columns2,
   Eye,
   Gamepad2,
   Globe,
@@ -36,6 +37,7 @@ import {
   Radio,
   Send,
   StopCircle,
+  Trophy,
   UserCheck,
   UserPlus,
   Users,
@@ -74,7 +76,12 @@ interface LiveViewProps {
   onExitLive?: () => void;
   onStartDirectChat?: (gamer: GamerDirectoryEntry) => void;
   requestedStreamId?: string | null;
-  prefillLive?: { title: string; gameTitle: string } | null;
+  prefillLive?: {
+    title: string;
+    gameTitle: string;
+    tournamentId?: string;
+    tournamentTitle?: string;
+  } | null;
   onClearPrefillLive?: () => void;
 }
 
@@ -110,6 +117,9 @@ export function LiveView({
   const [startMuted, setStartMuted] = useState(false);
   const [disallowComments, setDisallowComments] = useState(false);
   const [audience, setAudience] = useState<StreamAudience>('everyone');
+  const [isTournamentStream, setIsTournamentStream] = useState(false);
+  const [tournamentId, setTournamentId] = useState('');
+  const [tournamentTitle, setTournamentTitle] = useState('');
   const [creatingStream, setCreatingStream] = useState(false);
 
   // Streamer profile modal state & avatar cache
@@ -120,6 +130,9 @@ export function LiveView({
   const [streamerPosts, setStreamerPosts] = useState<FeedPost[]>([]);
   const [streamerFollowersCount, setStreamerFollowersCount] = useState<number>(0);
   const [streamerDmNotice, setStreamerDmNotice] = useState<string | null>(null);
+  const [streamerLightbox, setStreamerLightbox] = useState<{ url: string; label: string } | null>(
+    null
+  );
 
   // Following / followers subscriptions
   const [followingIds, setFollowingIds] = useState<Set<string>>(new Set());
@@ -145,6 +158,11 @@ export function LiveView({
     if (!prefillLive) return;
     setStreamTitle(prefillLive.title.slice(0, 120));
     setStreamGame(prefillLive.gameTitle.slice(0, 60));
+    if (prefillLive.tournamentId || prefillLive.tournamentTitle) {
+      setIsTournamentStream(true);
+      setTournamentId(prefillLive.tournamentId || '');
+      setTournamentTitle((prefillLive.tournamentTitle || prefillLive.title).slice(0, 120));
+    }
     if (currentUserId && profile) {
       setGoLiveOpen(true);
     } else {
@@ -186,13 +204,21 @@ export function LiveView({
         title: String(data.title || 'Live Broadcast'),
         gameTitle: String(data.gameTitle || 'Gaming'),
         videoMode: (data.videoMode as StreamVideoMode) || 'zego',
-        streamSource: data.streamSource === 'screen' ? 'screen' : 'camera',
+        streamSource:
+          data.streamSource === 'split'
+            ? 'split'
+            : data.streamSource === 'screen'
+              ? 'screen'
+              : 'camera',
         startMuted: Boolean(data.startMuted),
         allowComments: typeof data.allowComments === 'boolean' ? data.allowComments : true,
         audience:
           data.audience === 'gamers' || data.audience === 'private'
             ? (data.audience as StreamAudience)
             : 'everyone',
+        isTournament: Boolean(data.isTournament),
+        tournamentId: data.tournamentId ? String(data.tournamentId) : undefined,
+        tournamentTitle: data.tournamentTitle ? String(data.tournamentTitle) : undefined,
         posterUrl: String(data.posterUrl || GENERATED_ASSETS.liveStreamStage),
         zegoRoomId: data.zegoRoomId ? String(data.zegoRoomId) : undefined,
         visibility: data.visibility === 'private' ? 'private' : 'public',
@@ -537,7 +563,6 @@ export function LiveView({
         handle: activeStream.hostHandle,
         bio: `Streaming ${activeStream.gameTitle} live on Kodax.`,
         avatarUrl: activeHostAvatar,
-        coverUrl: activeStream.posterUrl,
         favoriteGame: activeStream.gameTitle,
         region: 'Global',
       });
@@ -599,6 +624,7 @@ export function LiveView({
       }
 
       const authorPosts: FeedPost[] = postsSnap.docs
+        .filter((d) => !d.id.startsWith('starter-post-'))
         .map((d) => {
           const data = d.data();
           return {
@@ -656,6 +682,7 @@ export function LiveView({
       startMuted,
       allowComments: !disallowComments,
       audience,
+      isTournament: isTournamentStream,
       posterUrl: GENERATED_ASSETS.liveStreamStage,
       zegoRoomId,
       visibility: audience === 'private' ? 'private' : 'public',
@@ -664,6 +691,16 @@ export function LiveView({
       startedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    if (isTournamentStream) {
+      const cleanTournamentId = tournamentId.trim();
+      if (cleanTournamentId && /^[a-zA-Z0-9_-]+$/.test(cleanTournamentId)) {
+        streamPayload.tournamentId = cleanTournamentId;
+      }
+      const cleanTournamentTitle = (tournamentTitle.trim() || cleanTitle).slice(0, 120);
+      if (cleanTournamentTitle) {
+        streamPayload.tournamentTitle = cleanTournamentTitle;
+      }
+    }
     if (profile.avatarUrl && profile.avatarUrl.length <= VALIDATION_LIMITS.MEDIA_URL_MAX) {
       streamPayload.hostAvatar = profile.avatarUrl;
     }
@@ -675,6 +712,9 @@ export function LiveView({
       setStartMuted(false);
       setDisallowComments(false);
       setAudience('everyone');
+      setIsTournamentStream(false);
+      setTournamentId('');
+      setTournamentTitle('');
       setGoLiveOpen(false);
       setActiveIndex(0);
     } catch (error) {
@@ -961,6 +1001,23 @@ export function LiveView({
             </div>
           </div>
 
+          {/* Tournament Broadcast Banner */}
+          {(activeStream.isTournament ||
+            activeStream.tournamentId ||
+            activeStream.tournamentTitle) && (
+            <div className="relative z-20 px-3 mt-2 pr-14">
+              <div className="inline-flex items-center gap-2 rounded-2xl bg-gradient-to-r from-amber-500/95 via-orange-500/95 to-red-600/95 text-white px-3 py-1.5 shadow-lg border border-white/25 max-w-full">
+                <Trophy className="w-3.5 h-3.5 shrink-0" />
+                <span className="text-[10px] font-black uppercase tracking-wider px-1.5 py-0.5 rounded bg-black/25 shrink-0">
+                  Tournament
+                </span>
+                <span className="text-xs font-bold truncate">
+                  {activeStream.tournamentTitle || activeStream.title}
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Live Connection Notice / Retry Banner */}
           {((!liveServiceReady && hasRealZegoRoom) || liveNotice) && (
             <div className="relative z-20 px-3 mt-2 pr-14">
@@ -1153,37 +1210,54 @@ export function LiveView({
                   />
                 </div>
 
-                {/* Broadcast Source: Camera vs Screen Share */}
+                {/* Broadcast Source: Camera, Screen Share, or Optional 50/50 Split */}
                 <div>
                   <label className="block text-sm font-medium text-zinc-600 mb-1.5">
                     Broadcast Source
                   </label>
-                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-zinc-100 rounded-2xl">
+                  <div className="grid grid-cols-3 gap-1.5 p-1 bg-zinc-100 rounded-2xl">
                     <button
                       type="button"
                       onClick={() => setStreamSource('camera')}
-                      className={`min-h-[42px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                      className={`min-h-[42px] px-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors ${
                         streamSource === 'camera'
                           ? 'bg-[#0A0A0C] text-white'
                           : 'text-zinc-600 hover:text-[#0A0A0C]'
                       }`}
                     >
-                      <Video className="w-4 h-4" />
+                      <Video className="w-4 h-4 shrink-0" />
                       <span>Camera</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setStreamSource('screen')}
-                      className={`min-h-[42px] rounded-xl text-sm font-semibold flex items-center justify-center gap-2 transition-colors ${
+                      className={`min-h-[42px] px-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors ${
                         streamSource === 'screen'
                           ? 'bg-[#0A0A0C] text-white'
                           : 'text-zinc-600 hover:text-[#0A0A0C]'
                       }`}
                     >
-                      <MonitorUp className="w-4 h-4" />
-                      <span>Screenshare</span>
+                      <MonitorUp className="w-4 h-4 shrink-0" />
+                      <span>Screen</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStreamSource('split')}
+                      className={`min-h-[42px] px-2 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                        streamSource === 'split'
+                          ? 'bg-[#0A0A0C] text-white'
+                          : 'text-zinc-600 hover:text-[#0A0A0C]'
+                      }`}
+                    >
+                      <Columns2 className="w-4 h-4 shrink-0" />
+                      <span>Split 50/50</span>
                     </button>
                   </div>
+                  {streamSource === 'split' && (
+                    <p className="text-[11px] font-medium text-zinc-500 mt-1.5 px-1">
+                      Top half shows your camera · Bottom half shares your game screen.
+                    </p>
+                  )}
                 </div>
 
                 {/* Audience */}
@@ -1247,6 +1321,30 @@ export function LiveView({
                       className="w-4 h-4 accent-[#0A0A0C]"
                     />
                   </label>
+
+                  <label className="flex items-center justify-between min-h-[48px] px-4 rounded-2xl bg-zinc-100 cursor-pointer">
+                    <span className="flex items-center gap-2.5 text-sm font-semibold text-[#0A0A0C]">
+                      <Trophy className="w-4 h-4 text-amber-600" />
+                      <span>Tournament Match Live</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={isTournamentStream}
+                      onChange={() => setIsTournamentStream((v) => !v)}
+                      className="w-4 h-4 accent-[#0A0A0C]"
+                    />
+                  </label>
+
+                  {isTournamentStream && (
+                    <input
+                      type="text"
+                      value={tournamentTitle}
+                      onChange={(e) => setTournamentTitle(e.target.value)}
+                      maxLength={120}
+                      placeholder="Tournament name (e.g. Kodax Cup Quarterfinal)"
+                      className="w-full min-h-[44px] rounded-2xl bg-zinc-100 border border-amber-300 px-4 text-sm focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
+                    />
+                  )}
                 </div>
 
                 <button
@@ -1278,31 +1376,78 @@ export function LiveView({
               transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
               className="w-full sm:max-w-md max-h-[86dvh] flex flex-col bg-white text-[#0A0A0C] rounded-t-3xl sm:rounded-3xl overflow-hidden shadow-2xl"
             >
-              <div className="flex items-center justify-end px-4 pt-3 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setStreamerModalOpen(false)}
-                  aria-label="Close streamer profile"
-                  className="w-9 h-9 rounded-full bg-zinc-100 text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 transition-colors"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
+              {streamerProfile.coverUrl ? (
+                <div className="relative h-28 w-full bg-zinc-100 shrink-0 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setStreamerLightbox({
+                        url: streamerProfile.coverUrl!,
+                        label: `${streamerProfile.displayName} cover`,
+                      })
+                    }
+                    aria-label="View streamer cover fullscreen"
+                    className="w-full h-full block cursor-zoom-in"
+                  >
+                    <img
+                      src={streamerProfile.coverUrl}
+                      alt={`${streamerProfile.displayName} cover`}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStreamerModalOpen(false)}
+                    aria-label="Close streamer profile"
+                    className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/50 text-white flex items-center justify-center hover:bg-black/75 transition-colors z-10"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center justify-end px-4 pt-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setStreamerModalOpen(false)}
+                    aria-label="Close streamer profile"
+                    className="w-9 h-9 rounded-full bg-zinc-100 text-[#0A0A0C] flex items-center justify-center hover:bg-zinc-200 transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
 
               <div className="flex-1 overflow-y-auto px-5 pb-6 no-scrollbar">
-                <div className="relative flex flex-col items-center text-center space-y-2.5 pt-1">
-                  <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-xl font-display font-bold shadow-md">
-                    {streamerProfile.avatarUrl ? (
+                <div
+                  className={`relative flex flex-col items-center text-center space-y-2.5 ${
+                    streamerProfile.coverUrl ? '-mt-10' : 'pt-1'
+                  }`}
+                >
+                  {streamerProfile.avatarUrl ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setStreamerLightbox({
+                          url: streamerProfile.avatarUrl!,
+                          label: streamerProfile.displayName,
+                        })
+                      }
+                      aria-label="View streamer profile picture fullscreen"
+                      className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-xl font-display font-bold shadow-md cursor-zoom-in"
+                    >
                       <img
                         src={streamerProfile.avatarUrl}
                         alt={streamerProfile.displayName}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover"
                       />
-                    ) : (
-                      streamerProfile.displayName.slice(0, 2).toUpperCase()
-                    )}
-                  </div>
+                    </button>
+                  ) : (
+                    <div className="w-20 h-20 rounded-full bg-[#0A0A0C] text-white border-4 border-white overflow-hidden flex items-center justify-center text-xl font-display font-bold shadow-md">
+                      {streamerProfile.displayName.slice(0, 2).toUpperCase()}
+                    </div>
+                  )}
 
                   <div>
                     <div className="flex items-center justify-center gap-1.5">
@@ -1511,6 +1656,36 @@ export function LiveView({
                 </div>
               </div>
             </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Fullscreen Streamer Avatar / Cover Lightbox */}
+      <AnimatePresence>
+        {streamerLightbox && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setStreamerLightbox(null)}
+            className="fixed inset-0 z-[70] bg-black/95 flex flex-col items-center justify-center p-4"
+          >
+            <button
+              type="button"
+              onClick={() => setStreamerLightbox(null)}
+              aria-label="Close image preview"
+              className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <img
+              src={streamerLightbox.url}
+              alt={streamerLightbox.label}
+              referrerPolicy="no-referrer"
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-full max-h-[82dvh] object-contain rounded-2xl shadow-2xl"
+            />
+            <p className="mt-3 text-sm font-semibold text-white/85">{streamerLightbox.label}</p>
           </motion.div>
         )}
       </AnimatePresence>

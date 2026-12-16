@@ -7,9 +7,12 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
-    name: Build Android Debug APK
+    name: Build Signed Android Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -52,16 +55,51 @@ jobs:
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      - name: Prepare Android signing keystore
+        env:
+          KODAX_KEYSTORE_BASE64: ${{ secrets.KODAX_KEYSTORE_BASE64 }}
+          KODAX_KEYSTORE_PASS: ${{ secrets.KODAX_KEYSTORE_PASS }}
+          KODAX_KEY_ALIAS: ${{ secrets.KODAX_KEY_ALIAS }}
+          KODAX_KEY_PASS: ${{ secrets.KODAX_KEY_PASS }}
+        run: |
+          if [ -n "$KODAX_KEYSTORE_BASE64" ]; then
+            echo "$KODAX_KEYSTORE_BASE64" | base64 -d > android/app/release-secret.keystore
+            echo "KODAX_KEYSTORE_PATH=$(pwd)/android/app/release-secret.keystore" >> "$GITHUB_ENV"
+            keytool -list -keystore android/app/release-secret.keystore -storepass "$KODAX_KEYSTORE_PASS" >/dev/null
+          else
+            keytool -list -keystore android/app/kodax-sideload.keystore -storepass android >/dev/null
+          fi
+
       - name: Make Gradle wrapper executable
         run: chmod +x android/gradlew
 
-      - name: Build Android APK
+      - name: Build & verify signed Android Release APK
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        run: |
+          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          ./gradlew assembleRelease --no-daemon \
+            -PKODAX_VERSION_CODE="$VERSION_CODE" \
+            -PKODAX_VERSION_NAME="$VERSION_NAME"
+          APK_IN="app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="app/build/outputs/apk/release/Kodax-v${VERSION_NAME}.apk"
+          cp "$APK_IN" "$APK_OUT"
+          "${ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --print-certs "$APK_OUT"
+          echo "APK_PATH=android/${APK_OUT}" >> "$GITHUB_ENV"
+          echo "APK_VERSION=${VERSION_NAME}" >> "$GITHUB_ENV"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: kodax-android-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.APK_PATH }}
           if-no-files-found: error
+
+      - name: Publish direct APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: apk-v${{ env.APK_VERSION }}
+          name: Kodax Android v${{ env.APK_VERSION }}
+          body: Direct installable Android APK (signed Release build). If you previously installed an older debug APK, uninstall it once before installing this release build.
+          files: ${{ env.APK_PATH }}

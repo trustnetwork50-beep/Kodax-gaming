@@ -51,7 +51,6 @@ import { FullScreenSearchModal } from './components/FullScreenSearchModal';
 import { HomeFeedView } from './components/HomeFeedView';
 import { LiveView } from './components/LiveView';
 import { ProfileView } from './components/ProfileView';
-import { ensureStarterContentOnFirstSignIn } from './data/starterData';
 import {
   auth,
   consumeGoogleRedirectResult,
@@ -231,9 +230,12 @@ function KodaxApp() {
   const [requestedDmUser, setRequestedDmUser] = useState<GamerDirectoryEntry | null>(null);
   const [requestedTournamentId, setRequestedTournamentId] = useState<string | null>(null);
   const [requestedChatId, setRequestedChatId] = useState<string | null>(null);
-  const [prefillLive, setPrefillLive] = useState<{ title: string; gameTitle: string } | null>(
-    null
-  );
+  const [prefillLive, setPrefillLive] = useState<{
+    title: string;
+    gameTitle: string;
+    tournamentId?: string;
+    tournamentTitle?: string;
+  } | null>(null);
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [adminDashboardOpen, setAdminDashboardOpen] = useState(false);
 
@@ -292,6 +294,7 @@ function KodaxApp() {
             handle: String(data.handle || makeSafeHandle(user)),
             bio: data.bio ? String(data.bio) : '',
             avatarUrl: data.avatarUrl ? String(data.avatarUrl) : undefined,
+            coverUrl: data.coverUrl ? String(data.coverUrl) : undefined,
             favoriteGame: data.favoriteGame ? String(data.favoriteGame) : '',
             region: data.region ? String(data.region) : '',
             experienceLevel: data.experienceLevel ? String(data.experienceLevel) : '',
@@ -392,8 +395,6 @@ function KodaxApp() {
           setObRegion('');
           setObBio('');
           setOnboardingOpen(true);
-
-          void ensureStarterContentOnFirstSignIn(user.uid, safeName, safeHandle);
         }
       } catch (error) {
         const errCode = (error as { code?: string })?.code || '';
@@ -819,9 +820,11 @@ function KodaxApp() {
     return (
       <div className="min-h-dvh kodax-canvas-bg text-[#0A0A0C] flex flex-col items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3">
-          <div className="w-14 h-14 rounded-2xl bg-[#0A0A0C] text-white flex items-center justify-center font-display text-2xl font-extrabold shadow-lg">
-            K
-          </div>
+          <img
+            src="/assets/aistudio/1797411860276_aa977d2d.jpg"
+            alt="Kodax"
+            className="w-16 h-16 rounded-2xl object-cover shadow-lg"
+          />
           <p className="font-display text-xl font-extrabold tracking-tight text-[#0A0A0C]">
             Kodax
           </p>
@@ -846,9 +849,14 @@ function KodaxApp() {
             <button
               type="button"
               onClick={() => setActiveTab('home')}
-              className="font-display text-2xl font-extrabold tracking-tight whitespace-nowrap shrink-0 text-[#0A0A0C]"
+              className="flex items-center gap-2 font-display text-2xl font-extrabold tracking-tight whitespace-nowrap shrink-0 text-[#0A0A0C]"
             >
-              Kodax
+              <img
+                src="/assets/aistudio/1797411860276_aa977d2d.jpg"
+                alt="Kodax logo"
+                className="w-8 h-8 rounded-lg object-cover shadow-sm"
+              />
+              <span>Kodax</span>
             </button>
 
             {/* Desktop Text Navigation Links */}
@@ -1011,8 +1019,8 @@ function KodaxApp() {
               setRequestedDmUser(gamer);
               setActiveTab('community');
             }}
-            onGoLiveForMatch={(title, gameTitle) => {
-              setPrefillLive({ title, gameTitle });
+            onGoLiveForMatch={(payload) => {
+              setPrefillLive(payload);
               setActiveTab('live');
             }}
             requestedTournamentId={requestedTournamentId}
@@ -1569,9 +1577,16 @@ function KodaxApp() {
               className="w-full sm:max-w-md bg-white/95 backdrop-blur-2xl border border-black/10 rounded-t-3xl sm:rounded-3xl p-6 space-y-4 shadow-2xl max-h-[92dvh] overflow-y-auto"
             >
               <div className="flex items-center justify-between">
-                <h2 className="font-display text-xl font-bold text-[#0A0A0C]">
-                  {authMode === 'signin' ? 'Sign in to Kodax' : 'Create Kodax Account'}
-                </h2>
+                <div className="flex items-center gap-2.5">
+                  <img
+                    src="/assets/aistudio/1797411860276_aa977d2d.jpg"
+                    alt="Kodax"
+                    className="w-8 h-8 rounded-lg object-cover shadow-sm"
+                  />
+                  <h2 className="font-display text-xl font-bold text-[#0A0A0C]">
+                    {authMode === 'signin' ? 'Sign in to Kodax' : 'Create Kodax Account'}
+                  </h2>
+                </div>
                 <button
                   type="button"
                   onClick={() => setAuthModalOpen(false)}

@@ -237,6 +237,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'hostId', 'hostName', 'hostHandle', 'hostAvatar', 'title', 'gameTitle', 'videoMode',
           'streamSource', 'startMuted', 'allowComments', 'audience',
+          'isTournament', 'tournamentId', 'tournamentTitle',
           'posterUrl', 'zegoRoomId', 'visibility', 'isLive', 'viewerCount', 'startedAt', 'updatedAt'
         ]) &&
         isValidId(data.hostId) &&
@@ -246,10 +247,13 @@ service cloud.firestore {
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
         data.gameTitle is string && data.gameTitle.size() >= 1 && data.gameTitle.size() <= 60 &&
         data.videoMode is string && data.videoMode in ['tactical', 'tournament', 'circuit', 'zego'] &&
-        (!('streamSource' in data) || (data.streamSource is string && data.streamSource in ['camera', 'screen'])) &&
+        (!('streamSource' in data) || (data.streamSource is string && data.streamSource in ['camera', 'screen', 'split'])) &&
         (!('startMuted' in data) || data.startMuted is bool) &&
         (!('allowComments' in data) || data.allowComments is bool) &&
         (!('audience' in data) || (data.audience is string && data.audience in ['everyone', 'gamers', 'private'])) &&
+        (!('isTournament' in data) || data.isTournament is bool) &&
+        (!('tournamentId' in data) || isValidId(data.tournamentId)) &&
+        isOptionalString(data, 'tournamentTitle', 120) &&
         data.posterUrl is string && data.posterUrl.size() >= 1 && data.posterUrl.size() <= 1000 &&
         isOptionalString(data, 'zegoRoomId', 128) &&
         data.visibility is string && data.visibility in ['public', 'private'] &&
@@ -344,6 +348,16 @@ service cloud.firestore {
         (!('editedAt' in data) || data.editedAt is timestamp);
     }
 
+    function isValidChatTyping(data, chatId, userId) {
+      return data.keys().hasAll(['userId', 'chatId', 'displayName', 'isTyping', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'chatId', 'displayName', 'isTyping', 'updatedAt']) &&
+        data.userId is string && data.userId == userId &&
+        data.chatId is string && data.chatId == chatId &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+        data.isTyping is bool &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidTournament(data) {
       return data.keys().hasAll([
           'title', 'gameTitle', 'format', 'maxParticipants', 'participantIds', 'participantCount',
@@ -352,7 +366,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'title', 'gameTitle', 'format', 'maxParticipants', 'participantIds', 'participantCount',
-          'organizerId', 'organizerName', 'organizerHandle', 'organizerAvatar',
+          'organizerId', 'organizerName', 'organizerHandle', 'organizerAvatar', 'bannerUrl',
           'prizeText', 'rulesText', 'scheduledAtText', 'status', 'visibility',
           'championId', 'championName', 'createdAt', 'updatedAt'
         ]) &&
@@ -367,6 +381,7 @@ service cloud.firestore {
         data.organizerName is string && data.organizerName.size() >= 1 && data.organizerName.size() <= 60 &&
         data.organizerHandle is string && data.organizerHandle.size() >= 2 && data.organizerHandle.size() <= 40 &&
         isOptionalString(data, 'organizerAvatar', 200000) &&
+        isOptionalString(data, 'bannerUrl', 200000) &&
         isOptionalString(data, 'prizeText', 100) &&
         isOptionalString(data, 'rulesText', 500) &&
         data.scheduledAtText is string && data.scheduledAtText.size() >= 1 && data.scheduledAtText.size() <= 80 &&
@@ -715,7 +730,8 @@ service cloud.firestore {
           (
             existing().hostId == request.auth.uid &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'gameTitle', 'isLive', 'allowComments', 'startMuted', 'streamSource', 'updatedAt'
+              'title', 'gameTitle', 'isLive', 'allowComments', 'startMuted', 'streamSource',
+              'isTournament', 'tournamentId', 'tournamentTitle', 'updatedAt'
             ])
           ) ||
           (
@@ -938,6 +954,29 @@ service cloud.firestore {
             isAdmin() ||
             (exists(/databases/$(database)/documents/chats/$(chatId)) && request.auth.uid in get(/databases/$(database)/documents/chats/$(chatId)).data.adminIds)
           );
+      }
+
+      match /typing/{userId} {
+        allow get: if isValidId(chatId) && isValidId(userId) && isChatParticipant(chatId);
+        allow list: if isValidId(chatId) && isChatParticipant(chatId);
+        allow create: if isVerifiedUser() &&
+          isOwner(userId) &&
+          isValidId(chatId) &&
+          isValidId(userId) &&
+          isChatParticipant(chatId) &&
+          isValidChatTyping(incoming(), chatId, userId) &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isOwner(userId) &&
+          isValidId(chatId) &&
+          isValidId(userId) &&
+          isChatParticipant(chatId) &&
+          isValidChatTyping(incoming(), chatId, userId) &&
+          incoming().userId == existing().userId &&
+          incoming().chatId == existing().chatId &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'isTyping', 'updatedAt']);
+        allow delete: if isVerifiedUser() && isOwner(userId) && isValidId(chatId) && isValidId(userId);
       }
     }
 

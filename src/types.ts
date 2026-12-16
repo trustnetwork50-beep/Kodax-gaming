@@ -113,7 +113,7 @@ export interface PostComment {
 }
 
 export type StreamVideoMode = 'tactical' | 'tournament' | 'circuit' | 'zego';
-export type StreamSource = 'camera' | 'screen';
+export type StreamSource = 'camera' | 'screen' | 'split';
 export type StreamAudience = 'everyone' | 'gamers' | 'private';
 
 export interface LiveStream {
@@ -129,6 +129,9 @@ export interface LiveStream {
   startMuted?: boolean;
   allowComments?: boolean;
   audience?: StreamAudience;
+  isTournament?: boolean;
+  tournamentId?: string;
+  tournamentTitle?: string;
   posterUrl: string;
   zegoRoomId?: string;
   visibility: 'public' | 'private';
@@ -201,6 +204,14 @@ export interface ChatMessage {
   editedAtMs?: number;
 }
 
+export interface ChatTyping {
+  userId: string;
+  chatId: string;
+  displayName: string;
+  isTyping: boolean;
+  updatedAtMs: number;
+}
+
 export type TournamentFormat = '1v1' | 'squad';
 export type TournamentStatus = 'open' | 'active' | 'completed';
 export type TournamentMatchStatus = 'pending' | 'live' | 'completed';
@@ -217,6 +228,7 @@ export interface Tournament {
   organizerName: string;
   organizerHandle: string;
   organizerAvatar?: string;
+  bannerUrl?: string;
   prizeText?: string;
   rulesText?: string;
   scheduledAtText: string;
