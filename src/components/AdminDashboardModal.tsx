@@ -120,7 +120,7 @@ export function AdminDashboardModal({
         if (cancelled) return;
         const saved = snap.exists() ? String(snap.data().apiBaseUrl || '') : '';
         setApkServerSavedUrl(saved);
-        setApkServerUrlInput(saved);
+        setApkServerUrlInput(saved || 'https://kodaxapp.ai.studio');
       })
       .catch(() => {});
     void getIntegrationStatus(true)
@@ -1386,7 +1386,7 @@ export function AdminDashboardModal({
                         type="url"
                         value={apkServerUrlInput}
                         onChange={(e) => setApkServerUrlInput(e.target.value)}
-                        placeholder="https://your-deployed-kodax-service.run.app"
+                        placeholder="https://kodaxapp.ai.studio"
                         className="w-full min-h-[46px] rounded-2xl bg-zinc-50 border border-black/15 px-4 text-sm text-[#0A0A0C] focus:outline-none focus:ring-2 focus:ring-[#0A0A0C]"
                       />
                       {apkServerSavedUrl && (

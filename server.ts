@@ -167,6 +167,8 @@ async function startServer(): Promise<void> {
       origin === 'https://localhost' ||
       origin === 'http://localhost' ||
       origin === 'capacitor://localhost' ||
+      origin === 'https://kodaxapp.ai.studio' ||
+      /^https:\/\/[a-z0-9.-]+\.ai\.studio$/i.test(origin) ||
       /^https:\/\/[a-z0-9-]+--[a-z0-9-]+\.run\.app$/i.test(origin) ||
       /^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(origin) ||
       (configuredAppUrl !== '' && origin === configuredAppUrl);

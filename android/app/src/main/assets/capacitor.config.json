@@ -13,7 +13,9 @@
 			"api.cloudinary.com",
 			"*.zegocloud.com",
 			"*.zego.im",
-			"*.run.app"
+			"*.run.app",
+			"kodaxapp.ai.studio",
+			"*.ai.studio"
 		]
 	},
 	"android": {

@@ -1,7 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 
-const DEFAULT_NATIVE_API_BASE_URL =
-  'https://ais-pre-2sd34pu73oc65hpv3ow4sr-472359029752.europe-west3.run.app';
+const DEFAULT_NATIVE_API_BASE_URL = 'https://kodaxapp.ai.studio';
 const RUNTIME_API_BASE_URL_KEY = 'kodax_runtime_api_base_url_v1';
 
 let memoryRuntimeApiBaseUrl = '';

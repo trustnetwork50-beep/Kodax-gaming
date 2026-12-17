@@ -16,6 +16,8 @@ const config: CapacitorConfig = {
       '*.zegocloud.com',
       '*.zego.im',
       '*.run.app',
+      'kodaxapp.ai.studio',
+      '*.ai.studio',
     ],
   },
   android: {

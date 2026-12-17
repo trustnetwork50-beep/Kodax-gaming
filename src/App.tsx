@@ -74,7 +74,7 @@ import {
   UserProfile,
   VALIDATION_LIMITS,
 } from './types';
-import { setRuntimeApiBaseUrl } from './utils/api';
+import { isPrivatePreviewProxyUrl, setRuntimeApiBaseUrl } from './utils/api';
 import { clearIntegrationStatusCache } from './utils/cloudinary';
 import { formatRelativeTime } from './utils/media';
 import {
@@ -508,7 +508,7 @@ function KodaxApp() {
       doc(db, 'appConfig', 'runtime'),
       (snap) => {
         const rawUrl = snap.exists() ? String(snap.data().apiBaseUrl || '') : '';
-        setRuntimeApiBaseUrl(rawUrl);
+        setRuntimeApiBaseUrl(rawUrl && !isPrivatePreviewProxyUrl(rawUrl) ? rawUrl : '');
         clearIntegrationStatusCache();
       },
       () => {
@@ -573,7 +573,7 @@ function KodaxApp() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Automatically purge ended or stale live streams once per verified session
+  // Automatically purge ended or stale live streams & ensure public APK backend URL is synced
   useEffect(() => {
     if (!authUser || !emailVerified) return;
     const adminFlag = isAdminEmail(authUser.email);
@@ -581,6 +581,23 @@ function KodaxApp() {
     if (cleanedStreamsKeyRef.current === key) return;
     cleanedStreamsKeyRef.current = key;
     void cleanupStaleLiveStreamsForActor({ uid: authUser.uid, isAdmin: adminFlag });
+
+    if (adminFlag && authUser.email) {
+      const runtimeRef = doc(db, 'appConfig', 'runtime');
+      void getDoc(runtimeRef)
+        .then((snap) => {
+          const existing = snap.exists() ? String(snap.data().apiBaseUrl || '').trim() : '';
+          if (!existing || isPrivatePreviewProxyUrl(existing)) {
+            return setDoc(runtimeRef, {
+              apiBaseUrl: 'https://kodaxapp.ai.studio',
+              updatedByEmail: authUser.email,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          return undefined;
+        })
+        .catch(() => {});
+    }
   }, [authUser, emailVerified]);
 
   // Subscribe to active public live streams for live notifications

@@ -88,7 +88,9 @@ public class MainActivity extends BridgeActivity {
                         popupSettings.setUserAgentString(popupUa);
                     }
 
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(popupWebView, true);
+                    CookieManager popupCookieManager = CookieManager.getInstance();
+                    popupCookieManager.setAcceptCookie(true);
+                    popupCookieManager.setAcceptThirdPartyCookies(popupWebView, true);
 
                     Dialog popupDialog = new Dialog(
                         MainActivity.this,
@@ -127,6 +129,7 @@ public class MainActivity extends BridgeActivity {
                         new WebChromeClient() {
                             @Override
                             public void onCloseWindow(WebView window) {
+                                CookieManager.getInstance().flush();
                                 if (popupDialog.isShowing()) {
                                     popupDialog.dismiss();
                                 }
@@ -135,7 +138,10 @@ public class MainActivity extends BridgeActivity {
                         }
                     );
 
-                    popupDialog.setOnDismissListener(dialog -> popupWebView.destroy());
+                    popupDialog.setOnDismissListener(dialog -> {
+                        CookieManager.getInstance().flush();
+                        popupWebView.destroy();
+                    });
                     popupDialog.show();
 
                     WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
